@@ -7,8 +7,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - run: |
-          for img in minio/minio:latest minio/minio:RELEASE.2025-04-22T22-12-26Z minio/minio:RELEASE.2024-08-03T04-33-23Z quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z quay.io/minio/minio:latest rustfs/rustfs:latest chrislusf/seaweedfs:latest; do
-            if docker pull -q "$img" >/dev/null 2>&1; then echo "OK $img $(docker image inspect -f '{{.Created}}' "$img")"; else echo "FAIL $img"; fi
-          done
-          docker run --rm --entrypoint sh quay.io/minio/minio:latest -c 'minio --version; which mc curl' || true
-          docker run --rm --entrypoint sh rustfs/rustfs:latest -c 'ls /; cat /etc/os-release | head -2; which curl wget' || true
+          docker pull -q rustfs/rustfs:latest
+          docker image inspect -f '{{json .Config.Labels}} {{json .Config.Env}} {{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.ExposedPorts}} {{json .Config.Healthcheck}} {{.Config.User}}' rustfs/rustfs:latest
+          docker image inspect -f '{{json .RepoDigests}}' rustfs/rustfs:latest
+          docker run --rm --entrypoint sh rustfs/rustfs:latest -c 'rustfs --version; ls /usr/bin | grep -E "^(curl|wget|nc)$"; cat /etc/os-release | head -1' || true
+          docker run -d --name s3 -p 9000:9000 -p 9001:9001 -e RUSTFS_ACCESS_KEY=docforge -e RUSTFS_SECRET_KEY=docforge-dev-secret -e RUSTFS_CONSOLE_ENABLE=true rustfs/rustfs:latest
+          sleep 8; docker logs s3 | tail -20
+          curl -si localhost:9000/health | head -5; curl -si localhost:9001/rustfs/console/health | head -3 ; curl -si localhost:9000/minio/health/live | head -3
+          curl -s "https://registry.hub.docker.com/v2/repositories/rustfs/rustfs/tags?page_size=15&ordering=last_updated" | jq -r '.results[].name'
