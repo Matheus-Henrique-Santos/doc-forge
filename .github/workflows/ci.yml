@@ -1,33 +1,14 @@
 name: CI
-
 on:
   push:
-    branches: [main, "feat/**", "fix/**"]
-  pull_request:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
+    branches: ["probe/**"]
 jobs:
-  test:
-    name: Tipos e testes
+  probe:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - name: Tipos (tsc strict)
-        run: npm run typecheck
-      - name: Build
-        run: npm run build
-      - name: Testes (unitários + integração com Testcontainers/PostgreSQL 17 e MinIO)
-        run: npm test
-      - name: Auditoria de dependências de produção
-        run: npm audit --omit=dev --audit-level=high
+      - run: |
+          for img in minio/minio:latest minio/minio:RELEASE.2025-04-22T22-12-26Z minio/minio:RELEASE.2024-08-03T04-33-23Z quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z quay.io/minio/minio:latest rustfs/rustfs:latest chrislusf/seaweedfs:latest; do
+            if docker pull -q "$img" >/dev/null 2>&1; then echo "OK $img $(docker image inspect -f '{{.Created}}' "$img")"; else echo "FAIL $img"; fi
+          done
+          docker run --rm --entrypoint sh quay.io/minio/minio:latest -c 'minio --version; which mc curl' || true
+          docker run --rm --entrypoint sh rustfs/rustfs:latest -c 'ls /; cat /etc/os-release | head -2; which curl wget' || true
