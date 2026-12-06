@@ -1,0 +1,63 @@
+import {
+  CreateBucketCommand,
+  GetObjectCommand,
+  HeadBucketCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import type { Config } from './config.js';
+
+export interface Storage {
+  put(key: string, body: Buffer, contentType: string): Promise<void>;
+  signedDownloadUrl(key: string, filename: string, ttlSeconds: number): Promise<string>;
+  ping(): Promise<boolean>;
+  ensureBucket(): Promise<void>;
+}
+
+export function createS3Storage(config: Config): Storage {
+  const credenciais = { accessKeyId: config.S3_ACCESS_KEY, secretAccessKey: config.S3_SECRET_KEY };
+  const interno = new S3Client({
+    endpoint: config.S3_ENDPOINT,
+    region: config.S3_REGION,
+    credentials: credenciais,
+    forcePathStyle: true,
+  });
+  // As URLs assinadas usam o endereço que o cliente final enxerga (ex.: localhost publicado no compose).
+  const publico = new S3Client({
+    endpoint: config.S3_PUBLIC_ENDPOINT ?? config.S3_ENDPOINT,
+    region: config.S3_REGION,
+    credentials: credenciais,
+    forcePathStyle: true,
+  });
+  const Bucket = config.S3_BUCKET;
+
+  return {
+    async put(key, body, contentType) {
+      await interno.send(new PutObjectCommand({ Bucket, Key: key, Body: body, ContentType: contentType }));
+    },
+    async signedDownloadUrl(key, filename, ttlSeconds) {
+      const comando = new GetObjectCommand({
+        Bucket,
+        Key: key,
+        ResponseContentDisposition: `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+      });
+      return getSignedUrl(publico, comando, { expiresIn: ttlSeconds });
+    },
+    async ping() {
+      try {
+        await interno.send(new HeadBucketCommand({ Bucket }));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async ensureBucket() {
+      try {
+        await interno.send(new HeadBucketCommand({ Bucket }));
+      } catch {
+        await interno.send(new CreateBucketCommand({ Bucket }));
+      }
+    },
+  };
+}

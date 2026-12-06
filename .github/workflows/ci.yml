@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Tipos e testes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Tipos (tsc strict)
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Testes (unitários + integração com Testcontainers/PostgreSQL 17 e MinIO)
+        run: npm test
+      - name: Auditoria de dependências de produção
+        run: npm audit --omit=dev --audit-level=high

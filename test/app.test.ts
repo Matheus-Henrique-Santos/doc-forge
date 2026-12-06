@@ -1,0 +1,54 @@
+import { describe, expect, it } from 'vitest';
+import { buildApp } from '../src/app.js';
+import { loadConfig } from '../src/config.js';
+import type { Db } from '../src/db.js';
+import type { Storage } from '../src/storage.js';
+
+const config = loadConfig({ DATABASE_URL: 'postgres://x', S3_ENDPOINT: 'http://s3', S3_ACCESS_KEY: 'a', S3_SECRET_KEY: 'b' });
+
+function montar(opcoes: { bancoNoAr: boolean; armazenamentoNoAr: boolean }) {
+  const db = {
+    query: async () => {
+      if (!opcoes.bancoNoAr) throw new Error('ECONNREFUSED');
+      return { rows: [] };
+    },
+  } as unknown as Db;
+  const storage: Storage = {
+    put: async () => undefined,
+    signedDownloadUrl: async () => 'http://s3/x',
+    ping: async () => opcoes.armazenamentoNoAr,
+    ensureBucket: async () => undefined,
+  };
+  return buildApp({ config, db, storage });
+}
+
+describe('app sem dependências reais', () => {
+  it('health 503 e indica o que caiu', async () => {
+    const app = await montar({ bancoNoAr: false, armazenamentoNoAr: true });
+    const r = await app.inject({ method: 'GET', url: '/health' });
+    expect(r.statusCode).toBe(503);
+    expect(r.json()).toEqual({ status: 'degraded', database: 'down', storage: 'up' });
+
+    const s3 = await (await montar({ bancoNoAr: true, armazenamentoNoAr: false })).inject({ method: 'GET', url: '/health' });
+    expect(s3.statusCode).toBe(503);
+    expect(s3.json().storage).toBe('down');
+  });
+
+  it('formato de chave inválido nem chega ao banco', async () => {
+    const app = await montar({ bancoNoAr: false, armazenamentoNoAr: true });
+    const r = await app.inject({ method: 'GET', url: '/v1/me', headers: { authorization: 'Bearer xyz' } });
+    expect(r.statusCode).toBe(401);
+  });
+
+  it('chave desconhecida → 401; erro inesperado → 500 sem vazar detalhe', async () => {
+    const ok = await montar({ bancoNoAr: true, armazenamentoNoAr: true });
+    const r = await ok.inject({ method: 'GET', url: '/v1/files/9b2f6a1e-3c4d-4e5f-8a9b-0c1d2e3f4a5b', headers: { authorization: 'Bearer df_live_abcdefghijkl' } });
+    expect(r.statusCode).toBe(401);
+
+    const fora = await montar({ bancoNoAr: false, armazenamentoNoAr: true });
+    const e = await fora.inject({ method: 'GET', url: '/v1/me', headers: { authorization: 'Bearer df_live_abcdefghijkl' } });
+    expect(e.statusCode).toBe(500);
+    expect(e.json()).toMatchObject({ code: 'internal_error' });
+    expect(e.body).not.toContain('ECONNREFUSED');
+  });
+});

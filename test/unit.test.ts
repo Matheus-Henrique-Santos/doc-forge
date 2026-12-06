@@ -1,0 +1,85 @@
+import { describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/config.js';
+import { detectType, safeFilename } from '../src/filetype.js';
+import { DEV_KEY, generateKey, hashKey, isKeyFormat, keyPrefix, parseScopes } from '../src/keys.js';
+
+describe('chaves de API', () => {
+  it('gera chaves no formato df_live_ e únicas', () => {
+    const a = generateKey();
+    const b = generateKey();
+    expect(a).toMatch(/^df_live_[A-Za-z0-9_-]{32}$/);
+    expect(a).not.toBe(b);
+    expect(isKeyFormat(a)).toBe(true);
+    expect(isKeyFormat(DEV_KEY)).toBe(true);
+  });
+
+  it('recusa formatos estranhos antes de ir ao banco', () => {
+    for (const chave of ['', 'df_', 'nt_dev_matheus_123', 'df_curta', 'df_com espaço_123456', 'df_' + 'a'.repeat(200)]) {
+      expect(isKeyFormat(chave)).toBe(false);
+    }
+  });
+
+  it('guarda só o SHA-256 e um prefixo exibível', () => {
+    expect(hashKey('df_dev_matheus_123').toString('hex')).toHaveLength(64);
+    expect(hashKey('a').equals(hashKey('a'))).toBe(true);
+    expect(keyPrefix(DEV_KEY)).toBe('df_dev_');
+    expect(keyPrefix('df_live_abcdefgh')).toBe('df_live_');
+  });
+
+  it('valida escopos', () => {
+    expect(parseScopes('files:read, files:write,files:read')).toEqual(['files:read', 'files:write']);
+    expect(() => parseScopes('')).toThrow(/ao menos um escopo/);
+    expect(() => parseScopes('files:delete')).toThrow(/escopo desconhecido: files:delete/);
+  });
+});
+
+describe('detecção de tipo por conteúdo', () => {
+  it('reconhece PDF, PNG e JPEG pelos magic bytes', () => {
+    expect(detectType(Buffer.from('%PDF-1.7\n...'))).toBe('application/pdf');
+    expect(detectType(Buffer.concat([Buffer.from('lixo\n'), Buffer.from('%PDF-1.4')]))).toBe('application/pdf');
+    expect(detectType(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0]))).toBe('image/png');
+    expect(detectType(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]))).toBe('image/jpeg');
+  });
+
+  it('recusa o resto, mesmo com nome .pdf', () => {
+    expect(detectType(Buffer.from('<html><body>%PDF falso depois de 1 KB'.padStart(2000, ' ')))).toBeNull();
+    expect(detectType(Buffer.from('GIF89a'))).toBeNull();
+    expect(detectType(Buffer.from([0x89, 0x50]))).toBeNull();
+    expect(detectType(Buffer.alloc(0))).toBeNull();
+  });
+
+  it('limpa o nome do arquivo', () => {
+    expect(safeFilename('../../etc/passwd.pdf', 'application/pdf')).toBe('passwd.pdf');
+    expect(safeFilename('C:\\Users\\ana\\Orçamento "final".pdf', 'application/pdf')).toBe('Orçamento final.pdf');
+    expect(safeFilename(undefined, 'image/png')).toBe('imagem.png');
+    expect(safeFilename('\u0000\u0007', 'image/jpeg')).toBe('imagem.jpg');
+    expect(safeFilename('a'.repeat(300) + '.pdf', 'application/pdf')).toHaveLength(200);
+  });
+});
+
+describe('configuração', () => {
+  const base = {
+    DATABASE_URL: 'postgres://x',
+    S3_ENDPOINT: 'http://minio:9000',
+    S3_ACCESS_KEY: 'a',
+    S3_SECRET_KEY: 'b',
+  };
+
+  it('aplica padrões seguros', () => {
+    const c = loadConfig(base);
+    expect(c.PORT).toBe(8100);
+    expect(c.APP_ENV).toBe('production');
+    expect(c.DEV_SEED).toBe(false);
+    expect(c.MAX_UPLOAD_MB).toBe(20);
+    expect(c.SIGNED_URL_TTL).toBe(900);
+  });
+
+  it('recusa DEV_SEED em produção', () => {
+    expect(() => loadConfig({ ...base, DEV_SEED: 'true', APP_ENV: 'production' })).toThrow(/DEV_SEED=true é recusado/);
+    expect(loadConfig({ ...base, DEV_SEED: 'true', APP_ENV: 'local' }).DEV_SEED).toBe(true);
+  });
+
+  it('explica o que falta', () => {
+    expect(() => loadConfig({})).toThrow(/DATABASE_URL/);
+  });
+});
