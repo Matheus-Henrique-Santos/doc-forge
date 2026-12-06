@@ -60,7 +60,7 @@ describe('detecção de tipo por conteúdo', () => {
 describe('configuração', () => {
   const base = {
     DATABASE_URL: 'postgres://x',
-    S3_ENDPOINT: 'http://minio:9000',
+    S3_ENDPOINT: 'http://s3:9000',
     S3_ACCESS_KEY: 'a',
     S3_SECRET_KEY: 'b',
   };

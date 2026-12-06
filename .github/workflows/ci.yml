@@ -27,7 +27,7 @@ jobs:
         run: npm run typecheck
       - name: Build
         run: npm run build
-      - name: Testes (unitários + integração com Testcontainers/PostgreSQL 17 e MinIO)
+      - name: Testes (unitários + integração com Testcontainers/PostgreSQL 17 e RustFS)
         run: npm test
       - name: Auditoria de dependências de produção
         run: npm audit --omit=dev --audit-level=high

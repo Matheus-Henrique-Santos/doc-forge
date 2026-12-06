@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { MinioContainer, type StartedMinioContainer } from '@testcontainers/minio';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import type { FastifyInstance } from 'fastify';
+import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { createClient, seedDevClient } from '../src/clients.js';
@@ -10,10 +10,13 @@ import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { createS3Storage } from '../src/storage.js';
 
-const MINIO_IMAGE = 'minio/minio:RELEASE.2025-09-07T16-13-09Z';
+// RustFS: armazenamento S3-compatível (Apache-2.0); o mesmo do compose.
+const S3_IMAGE = 'rustfs/rustfs:1.0.7';
+const S3_USER = 'docforge';
+const S3_SECRET = 'docforge-test-secret';
 
 let pg: StartedPostgreSqlContainer;
-let minio: StartedMinioContainer;
+let s3: StartedTestContainer;
 let db: Db;
 let app: FastifyInstance;
 let config: Config;
@@ -40,16 +43,20 @@ const PDF = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer 
 const auth = (chave: string) => ({ authorization: `Bearer ${chave}` });
 
 beforeAll(async () => {
-  [pg, minio] = await Promise.all([
+  [pg, s3] = await Promise.all([
     new PostgreSqlContainer('postgres:17-alpine').start(),
-    new MinioContainer(MINIO_IMAGE).start(),
+    new GenericContainer(S3_IMAGE)
+      .withEnvironment({ RUSTFS_ACCESS_KEY: S3_USER, RUSTFS_SECRET_KEY: S3_SECRET })
+      .withExposedPorts(9000)
+      .withWaitStrategy(Wait.forHttp('/health', 9000).forStatusCode(200))
+      .start(),
   ]);
   config = loadConfig({
     APP_ENV: 'test',
     DATABASE_URL: pg.getConnectionUri(),
-    S3_ENDPOINT: minio.getConnectionUrl(),
-    S3_ACCESS_KEY: minio.getUsername(),
-    S3_SECRET_KEY: minio.getPassword(),
+    S3_ENDPOINT: `http://${s3.getHost()}:${s3.getMappedPort(9000)}`,
+    S3_ACCESS_KEY: S3_USER,
+    S3_SECRET_KEY: S3_SECRET,
     S3_BUCKET: 'doc-forge-test',
     MAX_UPLOAD_MB: '1',
   });
@@ -65,7 +72,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app?.close();
   await db?.end();
-  await Promise.all([pg?.stop(), minio?.stop()]);
+  await Promise.all([pg?.stop(), s3?.stop()]);
 });
 
 describe('saúde e autenticação', () => {
