@@ -298,7 +298,8 @@ describe('templates versionados', () => {
       headers: auth(DEV_KEY),
       payload: { data: { ...RECIBO.sampleData, cliente: '<img src=x onerror=alert(1)>' } },
     });
-    expect(x.body).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(x.body).toContain('&lt;img src&#x3D;x onerror&#x3D;alert(1)&gt;');
+    expect(x.body).not.toContain('<img');
   });
 
   it('render por template grava nome e versão; variável faltando → 422', async () => {
