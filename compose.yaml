@@ -1,0 +1,71 @@
+name: doc-forge
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: docforge
+      POSTGRES_USER: docforge
+      POSTGRES_PASSWORD: docforge
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docforge -d docforge"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  s3:
+    # RustFS: armazenamento S3-compatível (Apache-2.0). Em produção, qualquer S3 (AWS, R2, etc.).
+    image: rustfs/rustfs:1.0.7
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-docforge}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-docforge-dev-secret}
+      RUSTFS_CONSOLE_ENABLE: "true"
+    volumes:
+      - files:/data
+    ports:
+      - "127.0.0.1:${S3_PORT:-8106}:9000"
+      - "127.0.0.1:${S3_CONSOLE_PORT:-8105}:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    image: doc-forge:dev
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+    environment:
+      PORT: "8100"
+      APP_ENV: ${APP_ENV:-local}
+      DEV_SEED: ${DEV_SEED:-true}
+      AUTO_MIGRATE: "true"
+      DATABASE_URL: postgres://docforge:docforge@db:5432/docforge
+      S3_ENDPOINT: http://s3:9000
+      # URLs assinadas apontam para o endereço que o seu navegador alcança.
+      S3_PUBLIC_ENDPOINT: http://localhost:${S3_PORT:-8106}
+      S3_BUCKET: doc-forge
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-docforge}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-docforge-dev-secret}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
+      SIGNED_URL_TTL: ${SIGNED_URL_TTL:-900}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8100}:8100"
+    healthcheck:
+      test: ["CMD", "node", "dist/cli.js", "healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  db:
+  files:

@@ -31,3 +31,72 @@ jobs:
         run: npm test
       - name: Auditoria de dependências de produção
         run: npm audit --omit=dev --audit-level=high
+
+  dev-scripts:
+    name: Dev scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: ShellCheck
+        run: shellcheck dev.sh
+      - name: Parser e PSScriptAnalyzer do dev.ps1
+        shell: pwsh
+        run: |
+          $erros = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/dev.ps1", [ref]$null, [ref]$erros) | Out-Null
+          if ($erros) { $erros; exit 1 }
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $achados = Invoke-ScriptAnalyzer -Path ./dev.ps1 -Severity Error
+          if ($achados) { $achados | Format-Table -AutoSize; exit 1 }
+
+  smoke:
+    name: Smoke (./dev.sh como no PC)
+    runs-on: ubuntu-latest
+    needs: [test, dev-scripts]
+    steps:
+      - uses: actions/checkout@v5
+      - name: Sobe com ./dev.sh (build da imagem + PostgreSQL + RustFS)
+        run: ./dev.sh up
+      - name: Autenticação com a chave dev e com chave criada pela CLI
+        run: |
+          set -euo pipefail
+          curl -fsS localhost:8100/health | jq -e '.database == "up" and .storage == "up"'
+          curl -fsS localhost:8100/v1/me -H 'Authorization: Bearer df_dev_matheus_123' | tee me.json
+          jq -e '.name == "Matheus" and (.scopes | index("admin"))' me.json
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8100/v1/me)" = 401
+          jq -e '.code == "unauthorized"' err.json
+          chave=$(docker compose exec -T api node dist/cli.js create-client --name Torque --scopes files:read | tail -n 1)
+          curl -fsS localhost:8100/v1/me -H "Authorization: Bearer $chave" | jq -e '.name == "Torque" and .scopes == ["files:read"]'
+          ./dev.sh status
+      - name: Upload de PDF, download pela URL assinada e recusa de tipo errado
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer df_dev_matheus_123'
+          printf '%%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n%%%%EOF\n' > orcamento.pdf
+          curl -fsS localhost:8100/v1/files -H "$H" -F file=@orcamento.pdf | tee f.json
+          jq -e '.contentType == "application/pdf" and .filename == "orcamento.pdf"' f.json
+          curl -fsS "$(jq -r .downloadUrl f.json)" -o baixado.pdf
+          test "$(sha256sum baixado.pdf | cut -d' ' -f1)" = "$(jq -r .sha256 f.json)"
+          curl -fsS "localhost:8100/v1/files/$(jq -r .id f.json)" -H "$H" | jq -e '.downloadUrl | startswith("http://localhost:8106/")'
+          echo '<html>nao sou pdf</html>' > falso.pdf
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8100/v1/files -H "$H" -F file=@falso.pdf)" = 415
+          jq -e '.code == "unsupported_file_type"' err.json
+      - name: Reinício mantém o seed idempotente
+        run: |
+          docker compose restart api
+          docker compose up -d --wait
+          test "$(docker compose exec -T db psql -U docforge -d docforge -tAc "select count(*) from api_clients where name = 'Matheus'")" = 1
+      - name: Recusa DEV_SEED em produção
+        run: |
+          if docker compose run --rm -e APP_ENV=production -e DEV_SEED=true api serve > out.txt 2>&1; then echo "deveria recusar"; exit 1; fi
+          grep -q "DEV_SEED=true é recusado" out.txt || { cat out.txt; exit 1; }
+      - name: Recusa porta ocupada por outro processo
+        run: |
+          ./dev.sh down
+          python3 -m http.server 8100 --bind 127.0.0.1 >/dev/null 2>&1 &
+          sleep 1
+          if ./dev.sh up 2> err.txt; then echo "deveria recusar"; exit 1; fi
+          grep -q "porta 8100 em uso" err.txt
+      - name: Logs em caso de falha
+        if: failure()
+        run: docker compose logs --tail=300

@@ -1,2 +1,113 @@
 # doc-forge
-API de documentos: HTML/template para PDF, juntar, dividir, comprimir e carimbar PDFs
+
+API de documentos para plugar em vários sistemas: guarda arquivos com segurança e, nas próximas fases, gera PDF a partir de HTML/templates, junta, divide, comprime e carimba PDFs. Cada sistema (oficina, clínica, gestão de compras…) usa a própria chave de API e só enxerga os próprios arquivos.
+
+> Status: **fase A** (base do serviço, autenticação por chave e armazenamento de arquivos com URL assinada). Roadmap abaixo.
+
+## Por que existe
+
+Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dompdf não suportam CSS moderno e cada sistema acaba com a sua gambiarra. O doc-forge concentra isso num serviço só, com fila, armazenamento e webhooks, e os projetos falam com ele por um adaptador (continuam funcionando sem ele).
+
+## Decisões
+
+| Tema | Escolha | Motivo |
+| --- | --- | --- |
+| Runtime | Node 24 LTS + TypeScript (strict) | Mesma base do renderizador (Playwright/Chromium) das próximas fases |
+| HTTP | Fastify 5 + zod 4 | Rápido, validação tipada de ponta a ponta |
+| Banco | PostgreSQL 17, migrations SQL versionadas | Metadados, clientes e (depois) jobs |
+| Arquivos | S3-compatível (RustFS local; em produção, qualquer S3) com URL assinada | O arquivo não passa pela API no download; expira sozinho |
+| Autenticação | `Authorization: Bearer df_…`, guardada só como SHA-256, com escopos | Multi-cliente sem sessão; chave vazada é revogada sem afetar os outros |
+| Tipo de arquivo | Conferido pelo conteúdo (magic bytes), não pelo nome | `nota.pdf` com HTML dentro é recusado (415) |
+| Erros | `application/problem+json` (RFC 9457) com `code` estável | Cliente trata por código, não por texto |
+| Testes | Vitest + Testcontainers (PostgreSQL e RustFS reais) | Testa o que roda em produção, sem mocks de banco |
+
+## API (fase A)
+
+| Método | Rota | Escopo | Descrição |
+| --- | --- | --- | --- |
+| GET | `/health` | — | Banco e armazenamento (`503` se algum cair) |
+| GET | `/v1/me` | qualquer | Cliente dono da chave e escopos |
+| POST | `/v1/files` | `files:write` | Envia PDF, PNG ou JPEG (multipart, campo `file`, até 20 MB) |
+| GET | `/v1/files/{id}` | `files:read` | Metadados + `downloadUrl` assinada (15 min) |
+
+Arquivo de outro cliente responde `404` (não revela que existe). Códigos de erro: `unauthorized` (401), `forbidden` (403), `file_not_found` (404), `file_too_large` (413), `unsupported_file_type` e `unsupported_media_type` (415), `missing_file`, `empty_file` e `invalid_request` (400).
+
+```bash
+curl -s http://localhost:8100/v1/files \
+  -H 'Authorization: Bearer df_dev_matheus_123' \
+  -F file=@orcamento.pdf
+```
+
+```json
+{
+  "id": "6f1c…",
+  "filename": "orcamento.pdf",
+  "contentType": "application/pdf",
+  "sizeBytes": 18234,
+  "sha256": "9a0e…",
+  "createdAt": "2026-12-06T23:40:00.000Z",
+  "downloadUrl": "http://localhost:8106/doc-forge/…&X-Amz-Signature=…",
+  "downloadUrlExpiresAt": "2026-12-06T23:55:00.000Z"
+}
+```
+
+Criar a chave de um sistema (é exibida uma vez só):
+
+```bash
+docker compose exec api node dist/cli.js create-client --name Torque --scopes files:read,files:write
+```
+
+## Rodar localmente
+
+Pré-requisito: Docker Desktop (no Windows, com o backend WSL2) ou Docker Engine no Linux/WSL. Não precisa de Node instalado.
+
+**Windows (PowerShell)**
+
+```powershell
+git clone https://github.com/Matheus-Henrique-Santos/doc-forge.git
+cd doc-forge
+.\dev.ps1                  # sobe; também: -Acao Down | Reset | Logs | Status
+```
+
+Se o PowerShell bloquear o script: `powershell -ExecutionPolicy Bypass -File .\dev.ps1`.
+
+**WSL / Linux**
+
+```bash
+git clone https://github.com/Matheus-Henrique-Santos/doc-forge.git ~/doc-forge
+cd ~/doc-forge
+./dev.sh                   # sobe; também: down | reset | logs | status
+```
+
+O script confere o Docker, cria o `.env`, checa se as portas estão livres, sobe a stack e espera o healthcheck.
+
+| O quê | Endereço |
+| --- | --- |
+| API | http://localhost:8100 (`/health`) |
+| Console do RustFS | http://localhost:8105 (usuário `docforge`, senha `docforge-dev-secret`) |
+| Chave de API dev | `df_dev_matheus_123` (cliente "Matheus", todos os escopos) |
+
+A chave dev só é criada com `DEV_SEED=true` e o serviço se recusa a subir com ela em `APP_ENV=production`.
+
+Testes (precisa de Node 24 e Docker):
+
+```bash
+npm ci
+npm run typecheck
+npm test
+```
+
+## Roadmap
+
+- [x] **A** — base do serviço, chave de API multi-cliente, armazenamento com URL assinada, Docker e CI
+- [ ] **B** — HTML → PDF com Chromium headless (sem rede externa, timeout, limite de páginas)
+- [ ] **C** — templates versionados (Handlebars + CSS) e prévia
+- [ ] **D** — juntar, dividir, comprimir e carimbar PDFs
+- [ ] **E** — imagens → PDF
+- [ ] **F** — fila, webhooks assinados (HMAC) e retenção
+- [ ] **G** — OpenAPI, SDKs (Laravel e TypeScript)
+- [ ] **H** — revisão de ponta a ponta
+
+## Licença
+
+MIT
