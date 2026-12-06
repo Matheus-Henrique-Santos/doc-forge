@@ -20,6 +20,11 @@ const esquema = z.object({
   S3_SECRET_KEY: z.string().min(1, 'S3_SECRET_KEY é obrigatória'),
   MAX_UPLOAD_MB: z.coerce.number().int().min(1).max(100).default(20),
   SIGNED_URL_TTL: z.coerce.number().int().min(60).max(86_400).default(900),
+  RENDER_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(15_000),
+  RENDER_MAX_PAGES: z.coerce.number().int().min(1).max(1000).default(50),
+  RENDER_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(2),
+  RENDER_MAX_QUEUE: z.coerce.number().int().min(0).max(200).default(10),
+  CHROMIUM_PATH: z.string().min(1).optional(),
 });
 
 export type Config = z.infer<typeof esquema>;

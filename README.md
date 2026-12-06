@@ -2,7 +2,7 @@
 
 API de documentos para plugar em vários sistemas: guarda arquivos com segurança e, nas próximas fases, gera PDF a partir de HTML/templates, junta, divide, comprime e carimba PDFs. Cada sistema (oficina, clínica, gestão de compras…) usa a própria chave de API e só enxerga os próprios arquivos.
 
-> Status: **fase A** (base do serviço, autenticação por chave e armazenamento de arquivos com URL assinada). Roadmap abaixo.
+> Status: **fases A e B** (autenticação por chave, armazenamento com URL assinada e HTML → PDF com Chromium). Roadmap abaixo.
 
 ## Por que existe
 
@@ -18,10 +18,12 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | Arquivos | S3-compatível (RustFS local; em produção, qualquer S3) com URL assinada | O arquivo não passa pela API no download; expira sozinho |
 | Autenticação | `Authorization: Bearer df_…`, guardada só como SHA-256, com escopos | Multi-cliente sem sessão; chave vazada é revogada sem afetar os outros |
 | Tipo de arquivo | Conferido pelo conteúdo (magic bytes), não pelo nome | `nota.pdf` com HTML dentro é recusado (415) |
+| HTML → PDF | Chromium headless via Playwright | CSS moderno (grid, flex, fontes) igual ao navegador, o que o dompdf não faz |
+| Isolamento do render | JavaScript desligado, rede bloqueada, timeout, limite de páginas e de concorrência | HTML de terceiro não consegue buscar URLs internas (SSRF) nem travar o serviço |
 | Erros | `application/problem+json` (RFC 9457) com `code` estável | Cliente trata por código, não por texto |
 | Testes | Vitest + Testcontainers (PostgreSQL e RustFS reais) | Testa o que roda em produção, sem mocks de banco |
 
-## API (fase A)
+## API
 
 | Método | Rota | Escopo | Descrição |
 | --- | --- | --- | --- |
@@ -29,8 +31,9 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | GET | `/v1/me` | qualquer | Cliente dono da chave e escopos |
 | POST | `/v1/files` | `files:write` | Envia PDF, PNG ou JPEG (multipart, campo `file`, até 20 MB) |
 | GET | `/v1/files/{id}` | `files:read` | Metadados + `downloadUrl` assinada (15 min) |
+| POST | `/v1/renders` | `renders:write` | HTML → PDF; o PDF vira um arquivo (`source: "render"`, `pages`) |
 
-Arquivo de outro cliente responde `404` (não revela que existe). Códigos de erro: `unauthorized` (401), `forbidden` (403), `file_not_found` (404), `file_too_large` (413), `unsupported_file_type` e `unsupported_media_type` (415), `missing_file`, `empty_file` e `invalid_request` (400).
+Arquivo de outro cliente responde `404` (não revela que existe). Códigos de erro: `unauthorized` (401), `forbidden` (403), `file_not_found` (404), `file_too_large` (413), `unsupported_file_type` e `unsupported_media_type` (415), `missing_file`, `empty_file` e `invalid_request` (400); no render, `html_too_large` (413), `too_many_pages` e `render_timeout` (422) e `renderer_busy` (503, tente de novo).
 
 ```bash
 curl -s http://localhost:8100/v1/files \
@@ -50,6 +53,19 @@ curl -s http://localhost:8100/v1/files \
   "downloadUrlExpiresAt": "2026-12-06T23:55:00.000Z"
 }
 ```
+
+### HTML → PDF
+
+O HTML precisa ser autossuficiente: o render roda **sem JavaScript e sem rede**, então CSS vai em `<style>` e imagens/fontes em `data:` URI. Limites: 2 MB de HTML, 50 páginas, 15 s.
+
+```bash
+curl -s http://localhost:8100/v1/renders \
+  -H 'Authorization: Bearer df_dev_matheus_123' \
+  -H 'content-type: application/json' \
+  -d '{"html": "<h1>Orçamento 42</h1><p>Total: R$ 1.234,56</p>", "filename": "orcamento-42", "options": {"format": "A4", "landscape": false, "margin": {"top": "15mm", "bottom": "15mm"}}}'
+```
+
+`options`: `format` (`A4`, `Letter`, `Legal`), `landscape`, `printBackground` (padrão `true`), `scale` (0.1–2) e `margin` (`top`/`right`/`bottom`/`left` em `px`, `mm`, `cm` ou `in`; padrão `10mm`). `@page { size: … }` no CSS tem precedência. A resposta é a mesma de `GET /v1/files/{id}`, com `pages`.
 
 Criar a chave de um sistema (é exibida uma vez só):
 
@@ -93,6 +109,7 @@ Testes (precisa de Node 24 e Docker):
 
 ```bash
 npm ci
+npx playwright install --with-deps --only-shell chromium
 npm run typecheck
 npm test
 ```
@@ -100,7 +117,7 @@ npm test
 ## Roadmap
 
 - [x] **A** — base do serviço, chave de API multi-cliente, armazenamento com URL assinada, Docker e CI
-- [ ] **B** — HTML → PDF com Chromium headless (sem rede externa, timeout, limite de páginas)
+- [x] **B** — HTML → PDF com Chromium headless (sem rede externa, timeout, limite de páginas)
 - [ ] **C** — templates versionados (Handlebars + CSS) e prévia
 - [ ] **D** — juntar, dividir, comprimir e carimbar PDFs
 - [ ] **E** — imagens → PDF

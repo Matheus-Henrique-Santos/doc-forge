@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
 import type { Db } from '../src/db.js';
+import type { PdfRenderer } from '../src/render/renderer.js';
 import type { Storage } from '../src/storage.js';
 
 const config = loadConfig({ DATABASE_URL: 'postgres://x', S3_ENDPOINT: 'http://s3', S3_ACCESS_KEY: 'a', S3_SECRET_KEY: 'b' });
@@ -19,7 +20,11 @@ function montar(opcoes: { bancoNoAr: boolean; armazenamentoNoAr: boolean }) {
     ping: async () => opcoes.armazenamentoNoAr,
     ensureBucket: async () => undefined,
   };
-  return buildApp({ config, db, storage });
+  const renderer: PdfRenderer = {
+    render: async () => ({ pdf: Buffer.from('%PDF-1.4'), pages: 1 }),
+    close: async () => undefined,
+  };
+  return buildApp({ config, db, storage, renderer });
 }
 
 describe('app sem dependências reais', () => {

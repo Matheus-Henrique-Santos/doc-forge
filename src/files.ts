@@ -1,0 +1,60 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { Config } from './config.js';
+import type { Db } from './db.js';
+import type { AllowedType } from './filetype.js';
+import type { Storage } from './storage.js';
+
+export interface FileRow {
+  id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: string;
+  sha256: string;
+  storage_key: string;
+  source: 'upload' | 'render';
+  pages: number | null;
+  created_at: Date;
+}
+
+interface Deps {
+  db: Db;
+  storage: Storage;
+  config: Config;
+}
+
+/** Grava o conteúdo no armazenamento e os metadados no banco, sempre sob o prefixo do cliente. */
+export async function saveFile(
+  { db, storage }: Deps,
+  clientId: string,
+  conteudo: Buffer,
+  tipo: AllowedType,
+  nome: string,
+  extra: { source: 'upload' | 'render'; pages?: number | null } = { source: 'upload' },
+): Promise<FileRow> {
+  const id = randomUUID();
+  const chave = `${clientId}/${id}`;
+  const sha256 = createHash('sha256').update(conteudo).digest('hex');
+  await storage.put(chave, conteudo, tipo);
+  const { rows } = await db.query<FileRow>(
+    `INSERT INTO files (id, client_id, filename, content_type, size_bytes, sha256, storage_key, source, pages)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING *`,
+    [id, clientId, nome, tipo, conteudo.length, sha256, chave, extra.source, extra.pages ?? null],
+  );
+  return rows[0]!;
+}
+
+export async function presentFile({ storage, config }: Deps, linha: FileRow) {
+  const ttl = config.SIGNED_URL_TTL;
+  return {
+    id: linha.id,
+    filename: linha.filename,
+    contentType: linha.content_type,
+    sizeBytes: Number(linha.size_bytes),
+    sha256: linha.sha256,
+    source: linha.source,
+    pages: linha.pages,
+    createdAt: linha.created_at.toISOString(),
+    downloadUrl: await storage.signedDownloadUrl(linha.storage_key, linha.filename, ttl),
+    downloadUrlExpiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
+  };
+}

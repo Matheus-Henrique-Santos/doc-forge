@@ -7,12 +7,15 @@ import { ProblemError, sendProblem } from './problem.js';
 import { filesRoutes } from './routes/files.js';
 import { healthRoutes } from './routes/health.js';
 import { meRoutes } from './routes/me.js';
+import { rendersRoutes } from './routes/renders.js';
+import type { PdfRenderer } from './render/renderer.js';
 import type { Storage } from './storage.js';
 
 export interface Deps {
   config: Config;
   db: Db;
   storage: Storage;
+  renderer: PdfRenderer;
 }
 
 export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
@@ -53,6 +56,9 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
         new ProblemError(415, 'unsupported_media_type', 'Envie o arquivo como multipart/form-data no campo "file".'),
       );
     }
+    if (erro.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+      return sendProblem(reply, new ProblemError(413, 'payload_too_large', 'O corpo da requisição é grande demais.'));
+    }
     const status = erro.statusCode ?? 500;
     if (status < 500) {
       return sendProblem(reply, new ProblemError(status, 'invalid_request', erro.message));
@@ -64,5 +70,6 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
   await app.register(healthRoutes(deps));
   await app.register(meRoutes(deps));
   await app.register(filesRoutes(deps));
+  await app.register(rendersRoutes(deps));
   return app;
 }

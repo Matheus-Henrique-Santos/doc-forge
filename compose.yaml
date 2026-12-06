@@ -58,6 +58,11 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:-docforge-dev-secret}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-20}
       SIGNED_URL_TTL: ${SIGNED_URL_TTL:-900}
+      RENDER_TIMEOUT_MS: ${RENDER_TIMEOUT_MS:-15000}
+      RENDER_MAX_PAGES: ${RENDER_MAX_PAGES:-50}
+      RENDER_CONCURRENCY: ${RENDER_CONCURRENCY:-2}
+    # O Chromium usa /dev/shm; o padrão de 64 MB do Docker quebra páginas grandes.
+    shm_size: 512mb
     ports:
       - "127.0.0.1:${APP_PORT:-8100}:8100"
     healthcheck:

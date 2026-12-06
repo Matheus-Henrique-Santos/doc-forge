@@ -8,6 +8,7 @@ import { createClient, seedDevClient } from '../src/clients.js';
 import { loadConfig, type Config } from '../src/config.js';
 import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
+import { createChromiumRenderer, type PdfRenderer } from '../src/render/renderer.js';
 import { createS3Storage } from '../src/storage.js';
 
 // RustFS: armazenamento S3-compatível (Apache-2.0); o mesmo do compose.
@@ -20,6 +21,7 @@ let s3: StartedTestContainer;
 let db: Db;
 let app: FastifyInstance;
 let config: Config;
+let renderer: PdfRenderer;
 
 function upload(chave: string, conteudo: Buffer, nome = 'doc.pdf', campo = 'file') {
   const fronteira = '----docforge' + Math.random().toString(16).slice(2);
@@ -61,16 +63,18 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
   await seedDevClient(db);
-  app = await buildApp({ config, db, storage });
+  renderer = createChromiumRenderer({ timeoutMs: 15_000, maxPages: 50, concurrency: 2, maxQueue: 10, executablePath: process.env['CHROMIUM_PATH'] });
+  app = await buildApp({ config, db, storage, renderer });
 });
 
 afterAll(async () => {
   await app?.close();
+  await renderer?.close();
   await db?.end();
   await Promise.all([pg?.stop(), s3?.stop()]);
 });
@@ -91,7 +95,7 @@ describe('saúde e autenticação', () => {
   it('GET /v1/me com a chave dev', async () => {
     const r = await app.inject({ method: 'GET', url: '/v1/me', headers: auth(DEV_KEY) });
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toMatchObject({ name: 'Matheus', scopes: ['files:read', 'files:write', 'admin'] });
+    expect(r.json()).toMatchObject({ name: 'Matheus', scopes: ['files:read', 'files:write', 'renders:write', 'admin'] });
   });
 
   it.each([
@@ -185,5 +189,59 @@ describe('arquivos', () => {
     const r = await app.inject({ method: 'GET', url: '/v1/nada' });
     expect(r.statusCode).toBe(404);
     expect(r.json().code).toBe('not_found');
+  });
+});
+
+describe('renderização HTML → PDF', () => {
+  const render = (chave: string, payload: unknown) =>
+    app.inject({ method: 'POST', url: '/v1/renders', headers: auth(chave), payload: payload as object });
+
+  it('gera o PDF, guarda como arquivo e devolve a URL assinada', async () => {
+    const r = await render(DEV_KEY, { html: '<h1>Recibo</h1><p>R$ 1.234,56</p>', filename: 'recibo-42', options: { format: 'A4' } });
+    expect(r.statusCode).toBe(201);
+    const corpo = r.json();
+    expect(corpo).toMatchObject({ filename: 'recibo-42.pdf', contentType: 'application/pdf', source: 'render', pages: 1 });
+    const baixado = Buffer.from(await (await fetch(corpo.downloadUrl)).arrayBuffer());
+    expect(baixado.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(createHash('sha256').update(baixado).digest('hex')).toBe(corpo.sha256);
+
+    const g = await app.inject({ method: 'GET', url: `/v1/files/${corpo.id}`, headers: auth(DEV_KEY) });
+    expect(g.json()).toMatchObject({ source: 'render', pages: 1 });
+  });
+
+  it('nome padrão e opções padrão', async () => {
+    const r = await render(DEV_KEY, { html: '<p>x</p>' });
+    expect(r.statusCode).toBe(201);
+    expect(r.json().filename).toBe('arquivo.pdf');
+  });
+
+  it('400 para opções inválidas e campos desconhecidos', async () => {
+    const margem = await render(DEV_KEY, { html: '<p>x</p>', options: { margin: { top: '1vh' } } });
+    expect(margem.statusCode).toBe(400);
+    expect(margem.json().code).toBe('invalid_request');
+    expect(JSON.stringify(margem.json().errors)).toContain('margin');
+    expect((await render(DEV_KEY, { html: '<p>x</p>', javascript: true })).statusCode).toBe(400);
+    expect((await render(DEV_KEY, { html: '' })).statusCode).toBe(400);
+  });
+
+  it('413 para HTML acima de 2 MB', async () => {
+    const r = await render(DEV_KEY, { html: 'a'.repeat(2 * 1024 * 1024 + 1) });
+    expect(r.statusCode).toBe(413);
+    expect(r.json().code).toBe('html_too_large');
+  });
+
+  it('422 para documento longo demais, sem gravar arquivo', async () => {
+    const antes = (await db.query("SELECT count(*)::int AS n FROM files WHERE source = 'render'")).rows[0].n;
+    const r = await render(DEV_KEY, { html: '<div style="break-after: page">p</div>'.repeat(60) });
+    expect(r.statusCode).toBe(422);
+    expect(r.json()).toMatchObject({ code: 'too_many_pages', pages: 60, maxPages: 50 });
+    expect((await db.query("SELECT count(*)::int AS n FROM files WHERE source = 'render'")).rows[0].n).toBe(antes);
+  });
+
+  it('403 sem o escopo renders:write', async () => {
+    const { key } = await createClient(db, 'SóArquivos', ['files:read', 'files:write']);
+    const r = await render(key, { html: '<p>x</p>' });
+    expect(r.statusCode).toBe(403);
+    expect(r.json().requiredScope).toBe('renders:write');
   });
 });

@@ -5,6 +5,7 @@ import { createClient, seedDevClient } from './clients.js';
 import { loadConfig } from './config.js';
 import { createPool, migrate } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
+import { createChromiumRenderer } from './render/renderer.js';
 import { createS3Storage } from './storage.js';
 
 async function serve(): Promise<void> {
@@ -17,9 +18,17 @@ async function serve(): Promise<void> {
     const criado = await seedDevClient(db);
     console.log(`chave dev ${criado ? 'criada' : 'já existe'}: ${DEV_KEY} (cliente "Matheus"; só desenvolvimento)`);
   }
-  const app = await buildApp({ config, db, storage }, { logger: true });
+  const renderer = createChromiumRenderer({
+    timeoutMs: config.RENDER_TIMEOUT_MS,
+    maxPages: config.RENDER_MAX_PAGES,
+    concurrency: config.RENDER_CONCURRENCY,
+    maxQueue: config.RENDER_MAX_QUEUE,
+    executablePath: config.CHROMIUM_PATH,
+  });
+  const app = await buildApp({ config, db, storage, renderer }, { logger: true });
   const encerrar = async () => {
     await app.close();
+    await renderer.close();
     await db.end();
     process.exit(0);
   };

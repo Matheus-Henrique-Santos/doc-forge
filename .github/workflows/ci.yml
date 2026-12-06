@@ -23,6 +23,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Chromium headless (mesma versão do Playwright do lockfile)
+        run: npx playwright install --with-deps --only-shell chromium
       - name: Tipos (tsc strict)
         run: npm run typecheck
       - name: Build
@@ -81,6 +83,19 @@ jobs:
           echo '<html>nao sou pdf</html>' > falso.pdf
           test "$(curl -s -o err.json -w '%{http_code}' localhost:8100/v1/files -H "$H" -F file=@falso.pdf)" = 415
           jq -e '.code == "unsupported_file_type"' err.json
+      - name: HTML → PDF pela API, sem acesso à rede
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer df_dev_matheus_123'
+          python3 -m http.server 9999 --bind 0.0.0.0 > acessos.log 2>&1 &
+          sleep 1
+          jq -n --arg html '<style>.g{display:grid;grid-template-columns:1fr 1fr}</style><h1>Orçamento 42</h1><div class="g"><p>Óleo</p><p>R$ 120,00</p></div><img src="http://172.17.0.1:9999/espiao.png">' \
+            '{html: $html, filename: "orcamento-42", options: {format: "A4"}}' > render.json
+          curl -fsS localhost:8100/v1/renders -H "$H" -H 'content-type: application/json' -d @render.json | tee r.json
+          jq -e '.source == "render" and .pages == 1 and .filename == "orcamento-42.pdf"' r.json
+          curl -fsS "$(jq -r .downloadUrl r.json)" -o orcamento.pdf
+          test "$(head -c 5 orcamento.pdf)" = "%PDF-"
+          ! grep -q espiao acessos.log
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api
