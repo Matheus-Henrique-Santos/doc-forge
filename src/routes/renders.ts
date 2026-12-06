@@ -6,13 +6,19 @@ import type { Deps } from '../app.js';
 import { presentFile, saveFile } from '../files.js';
 import { safeFilename } from '../filetype.js';
 import { ProblemError } from '../problem.js';
+import { renderTemplate } from '../templates/engine.js';
+import { findTemplate } from '../templates/store.js';
+import { templateName } from './templates.js';
 
 export const MAX_HTML_BYTES = 2 * 1024 * 1024;
 
 const medida = z.string().regex(/^\d{1,3}(\.\d{1,2})?(px|mm|cm|in)$/, 'use um número com px, mm, cm ou in (ex.: 10mm)');
 
 const corpo = z.object({
-  html: z.string().min(1, 'informe o HTML'),
+  html: z.string().min(1, 'informe o HTML').optional(),
+  template: templateName.optional(),
+  version: z.number().int().min(1).optional(),
+  data: z.record(z.string(), z.unknown()).optional(),
   filename: z.string().max(200).optional(),
   options: z
     .object({
@@ -33,7 +39,16 @@ const corpo = z.object({
       scale: 1,
       margin: { top: '10mm', right: '10mm', bottom: '10mm', left: '10mm' },
     }),
-}).strict();
+})
+  .strict()
+  .refine((c) => (c.html === undefined) !== (c.template === undefined), {
+    message: 'envie html OU template (um dos dois)',
+    path: ['html'],
+  })
+  .refine((c) => c.template !== undefined || (c.version === undefined && c.data === undefined), {
+    message: 'version e data só valem com template',
+    path: ['template'],
+  });
 
 export function rendersRoutes(deps: Deps): FastifyPluginAsync {
   return async (instancia) => {
@@ -44,13 +59,22 @@ export function rendersRoutes(deps: Deps): FastifyPluginAsync {
       '/v1/renders',
       { preHandler: requireScope('renders:write'), bodyLimit: MAX_HTML_BYTES * 2, schema: { body: corpo } },
       async (request, reply) => {
-        const { html, filename, options } = request.body;
+        const { filename, options } = request.body;
+        let html = request.body.html ?? '';
+        let origem: { name: string; version: number } | null = null;
+        if (request.body.template) {
+          const t = await findTemplate(deps.db, request.client.id, request.body.template, request.body.version);
+          if (!t) throw new ProblemError(404, 'template_not_found', `Template ${request.body.template} não encontrado.`);
+          html = renderTemplate(t.html, t.css, request.body.data ?? {});
+          origem = { name: t.name, version: t.version };
+        }
         if (Buffer.byteLength(html, 'utf8') > MAX_HTML_BYTES) {
           throw new ProblemError(413, 'html_too_large', 'O HTML passa de 2 MB. Reduza imagens embutidas.');
         }
         const { pdf, pages } = await deps.renderer.render(html, options);
-        const nome = safeFilename(filename?.toLowerCase().endsWith('.pdf') ? filename : filename && `${filename}.pdf`, 'application/pdf');
-        const linha = await saveFile(deps, request.client.id, pdf, 'application/pdf', nome, { source: 'render', pages });
+        const base = filename ?? (origem ? `${origem.name}-v${origem.version}` : undefined);
+        const nome = safeFilename(base?.toLowerCase().endsWith('.pdf') ? base : base && `${base}.pdf`, 'application/pdf');
+        const linha = await saveFile(deps, request.client.id, pdf, 'application/pdf', nome, { source: 'render', pages, template: origem });
         return reply.code(201).header('location', `/v1/files/${linha.id}`).send(await presentFile(deps, linha));
       },
     );

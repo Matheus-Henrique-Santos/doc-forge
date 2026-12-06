@@ -2,7 +2,7 @@
 
 API de documentos para plugar em vários sistemas: guarda arquivos com segurança e, nas próximas fases, gera PDF a partir de HTML/templates, junta, divide, comprime e carimba PDFs. Cada sistema (oficina, clínica, gestão de compras…) usa a própria chave de API e só enxerga os próprios arquivos.
 
-> Status: **fases A e B** (autenticação por chave, armazenamento com URL assinada e HTML → PDF com Chromium). Roadmap abaixo.
+> Status: **fases A a C** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium e templates versionados). Roadmap abaixo.
 
 ## Por que existe
 
@@ -31,7 +31,10 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | GET | `/v1/me` | qualquer | Cliente dono da chave e escopos |
 | POST | `/v1/files` | `files:write` | Envia PDF, PNG ou JPEG (multipart, campo `file`, até 20 MB) |
 | GET | `/v1/files/{id}` | `files:read` | Metadados + `downloadUrl` assinada (15 min) |
-| POST | `/v1/renders` | `renders:write` | HTML → PDF; o PDF vira um arquivo (`source: "render"`, `pages`) |
+| POST | `/v1/renders` | `renders:write` | HTML ou template + dados → PDF; o PDF vira um arquivo (`source: "render"`, `pages`, `template`) |
+| PUT | `/v1/templates/{name}` | `templates:write` | Cria/atualiza template (nova versão só se mudou: `201`; igual: `200`) |
+| GET | `/v1/templates/{name}` | `templates:read` | Última versão (`/versions/{n}` para uma específica) |
+| POST | `/v1/templates/{name}/preview` | `templates:read` | HTML aplicado aos dados (ou ao `sampleData`), para conferir antes do PDF |
 
 Arquivo de outro cliente responde `404` (não revela que existe). Códigos de erro: `unauthorized` (401), `forbidden` (403), `file_not_found` (404), `file_too_large` (413), `unsupported_file_type` e `unsupported_media_type` (415), `missing_file`, `empty_file` e `invalid_request` (400); no render, `html_too_large` (413), `too_many_pages` e `render_timeout` (422) e `renderer_busy` (503, tente de novo).
 
@@ -66,6 +69,22 @@ curl -s http://localhost:8100/v1/renders \
 ```
 
 `options`: `format` (`A4`, `Letter`, `Legal`), `landscape`, `printBackground` (padrão `true`), `scale` (0.1–2) e `margin` (`top`/`right`/`bottom`/`left` em `px`, `mm`, `cm` ou `in`; padrão `10mm`). `@page { size: … }` no CSS tem precedência. A resposta é a mesma de `GET /v1/files/{id}`, com `pages`.
+
+### Templates
+
+Templates são [Handlebars](https://handlebarsjs.com/) em modo estrito (variável ausente → `422 missing_variable`), com escape de HTML nos dados e versão imutável: o PDF guarda qual versão gerou o documento, então um orçamento antigo pode ser regerado igual.
+
+```bash
+curl -s -X PUT http://localhost:8100/v1/templates/recibo \
+  -H 'Authorization: Bearer df_dev_matheus_123' -H 'content-type: application/json' \
+  -d '{"html": "<h1>Recibo {{numero}}</h1><p>{{cliente}} — {{money total}} em {{date emitidoEm}}</p>", "css": "h1 { color: #1e3a8a }", "sampleData": {"numero": 1, "cliente": "Ana", "total": 123456, "emitidoEm": "2026-12-06T15:00:00Z"}}'
+
+curl -s http://localhost:8100/v1/renders \
+  -H 'Authorization: Bearer df_dev_matheus_123' -H 'content-type: application/json' \
+  -d '{"template": "recibo", "data": {"numero": 42, "cliente": "Bia", "total": 99000, "emitidoEm": "2026-12-06T15:00:00Z"}}'
+```
+
+Helpers: `{{money centavos}}` → `R$ 1.234,56` (inteiro em centavos), `{{date iso}}` → `06/12/2026` e `{{date iso "datetime"}}` → `06/12/2026, 12:00` (fuso America/Sao_Paulo), `{{upper texto}}`. Partials e acesso a protótipos ficam desligados. Códigos: `invalid_template`, `missing_variable`, `invalid_helper_argument` (422), `template_not_found` (404), `template_too_large` (413, limite 512 KB).
 
 Criar a chave de um sistema (é exibida uma vez só):
 
@@ -118,7 +137,7 @@ npm test
 
 - [x] **A** — base do serviço, chave de API multi-cliente, armazenamento com URL assinada, Docker e CI
 - [x] **B** — HTML → PDF com Chromium headless (sem rede externa, timeout, limite de páginas)
-- [ ] **C** — templates versionados (Handlebars + CSS) e prévia
+- [x] **C** — templates versionados (Handlebars + CSS) e prévia
 - [ ] **D** — juntar, dividir, comprimir e carimbar PDFs
 - [ ] **E** — imagens → PDF
 - [ ] **F** — fila, webhooks assinados (HMAC) e retenção

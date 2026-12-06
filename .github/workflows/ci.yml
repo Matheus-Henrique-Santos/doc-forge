@@ -96,6 +96,19 @@ jobs:
           curl -fsS "$(jq -r .downloadUrl r.json)" -o orcamento.pdf
           test "$(head -c 5 orcamento.pdf)" = "%PDF-"
           ! grep -q espiao acessos.log
+      - name: Template versionado → prévia → PDF
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer df_dev_matheus_123'
+          J='content-type: application/json'
+          tpl='{"html":"<h1>Recibo {{numero}}</h1><p>{{cliente}}: {{money total}}</p>","sampleData":{"numero":7,"cliente":"Ana","total":123456}}'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT localhost:8100/v1/templates/recibo -H "$H" -H "$J" -d "$tpl")" = 201
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X PUT localhost:8100/v1/templates/recibo -H "$H" -H "$J" -d "$tpl")" = 200
+          curl -fsS -X POST localhost:8100/v1/templates/recibo/preview -H "$H" -H "$J" -d '{}' | grep -q 'Recibo 7'
+          curl -fsS localhost:8100/v1/renders -H "$H" -H "$J" -d '{"template":"recibo","data":{"numero":8,"cliente":"Bia","total":990}}' | tee t.json
+          jq -e '.template == {"name":"recibo","version":1} and .filename == "recibo-v1.pdf"' t.json
+          test "$(curl -s -o err.json -w '%{http_code}' localhost:8100/v1/renders -H "$H" -H "$J" -d '{"template":"recibo","data":{}}')" = 422
+          jq -e '.code == "missing_variable"' err.json
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

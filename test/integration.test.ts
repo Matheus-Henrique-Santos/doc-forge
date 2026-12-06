@@ -63,7 +63,7 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
@@ -95,7 +95,7 @@ describe('saúde e autenticação', () => {
   it('GET /v1/me com a chave dev', async () => {
     const r = await app.inject({ method: 'GET', url: '/v1/me', headers: auth(DEV_KEY) });
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toMatchObject({ name: 'Matheus', scopes: ['files:read', 'files:write', 'renders:write', 'admin'] });
+    expect(r.json()).toMatchObject({ name: 'Matheus', scopes: ['files:read', 'files:write', 'renders:write', 'templates:read', 'templates:write', 'admin'] });
   });
 
   it.each([
@@ -243,5 +243,98 @@ describe('renderização HTML → PDF', () => {
     const r = await render(key, { html: '<p>x</p>' });
     expect(r.statusCode).toBe(403);
     expect(r.json().requiredScope).toBe('renders:write');
+  });
+});
+
+describe('templates versionados', () => {
+  const put = (chave: string, nome: string, payload: object) =>
+    app.inject({ method: 'PUT', url: `/v1/templates/${nome}`, headers: auth(chave), payload });
+  const RECIBO = {
+    html: '<h1>Recibo {{numero}}</h1><p>{{cliente}}</p><p>{{money total}}</p><p>{{date emitidoEm}}</p>',
+    css: 'h1 { font-family: sans-serif }',
+    sampleData: { numero: 1, cliente: 'Ana', total: 123456, emitidoEm: '2026-12-07T02:30:00Z' },
+  };
+
+  it('igual → mesma versão (200); diferente → nova versão (201)', async () => {
+    const a = await put(DEV_KEY, 'recibo', RECIBO);
+    expect(a.statusCode).toBe(201);
+    expect(a.json()).toMatchObject({ name: 'recibo', version: 1 });
+    const b = await put(DEV_KEY, 'recibo', RECIBO);
+    expect(b.statusCode).toBe(200);
+    expect(b.json().version).toBe(1);
+    const c = await put(DEV_KEY, 'recibo', { ...RECIBO, css: 'h1 { color: navy }' });
+    expect(c.statusCode).toBe(201);
+    expect(c.json().version).toBe(2);
+    expect((await app.inject({ method: 'GET', url: '/v1/templates/recibo', headers: auth(DEV_KEY) })).json().version).toBe(2);
+    const v1 = await app.inject({ method: 'GET', url: '/v1/templates/recibo/versions/1', headers: auth(DEV_KEY) });
+    expect(v1.json().css).toBe(RECIBO.css);
+  });
+
+  it('gravações iguais simultâneas geram uma versão só', async () => {
+    const corpo = { html: '<p>{{x}}</p>' };
+    const respostas = await Promise.all(Array.from({ length: 8 }, () => put(DEV_KEY, 'concorrente', corpo)));
+    expect(respostas.filter((r) => r.statusCode === 201)).toHaveLength(1);
+    expect(new Set(respostas.map((r) => r.json().version))).toEqual(new Set([1]));
+  });
+
+  it('422 para template com erro de sintaxe; 400 para nome inválido', async () => {
+    const r = await put(DEV_KEY, 'quebrado', { html: '{{#each itens}}<p>{{nome}}</p>' });
+    expect(r.statusCode).toBe(422);
+    expect(r.json().code).toBe('invalid_template');
+    expect((await put(DEV_KEY, 'Com Espaço', { html: '<p>x</p>' })).statusCode).toBe(400);
+  });
+
+  it('prévia usa sampleData, escapa dados e responde HTML com CSP', async () => {
+    await put(DEV_KEY, 'recibo', RECIBO);
+    const p = await app.inject({ method: 'POST', url: '/v1/templates/recibo/preview', headers: auth(DEV_KEY), payload: {} });
+    expect(p.statusCode).toBe(200);
+    expect(p.headers['content-type']).toContain('text/html');
+    expect(p.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(p.body.replace(/\u00a0/g, ' ')).toContain('R$ 1.234,56');
+    expect(p.body).toContain('06/12/2026');
+    const x = await app.inject({
+      method: 'POST',
+      url: '/v1/templates/recibo/preview',
+      headers: auth(DEV_KEY),
+      payload: { data: { ...RECIBO.sampleData, cliente: '<img src=x onerror=alert(1)>' } },
+    });
+    expect(x.body).toContain('&lt;img src=x onerror=alert(1)&gt;');
+  });
+
+  it('render por template grava nome e versão; variável faltando → 422', async () => {
+    const v = (await put(DEV_KEY, 'recibo', RECIBO)).json().version;
+    const r = await app.inject({
+      method: 'POST',
+      url: '/v1/renders',
+      headers: auth(DEV_KEY),
+      payload: { template: 'recibo', data: RECIBO.sampleData },
+    });
+    expect(r.statusCode).toBe(201);
+    expect(r.json()).toMatchObject({ filename: `recibo-v${v}.pdf`, pages: 1, template: { name: 'recibo', version: v } });
+
+    const falta = await app.inject({
+      method: 'POST',
+      url: '/v1/renders',
+      headers: auth(DEV_KEY),
+      payload: { template: 'recibo', data: { numero: 1 } },
+    });
+    expect(falta.statusCode).toBe(422);
+    expect(falta.json()).toMatchObject({ code: 'missing_variable', variable: 'cliente' });
+  });
+
+  it('html e template juntos → 400; data sem template → 400', async () => {
+    const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth(DEV_KEY), payload: { html: '<p>x</p>', template: 'recibo' } });
+    expect(r.statusCode).toBe(400);
+    const d = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth(DEV_KEY), payload: { html: '<p>x</p>', data: {} } });
+    expect(d.statusCode).toBe(400);
+  });
+
+  it('isolamento: outro cliente não vê nem usa o template', async () => {
+    await put(DEV_KEY, 'recibo', RECIBO);
+    const { key } = await createClient(db, 'OutroSistema', ['templates:read', 'renders:write']);
+    expect((await app.inject({ method: 'GET', url: '/v1/templates/recibo', headers: auth(key) })).statusCode).toBe(404);
+    const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth(key), payload: { template: 'recibo', data: RECIBO.sampleData } });
+    expect(r.statusCode).toBe(404);
+    expect(r.json().code).toBe('template_not_found');
   });
 });
