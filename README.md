@@ -177,7 +177,7 @@ Os dois transformam erros da API em exceções com o `code` estável (`missing_v
 
 ## Imagem Docker
 
-A cada push na `main` com o CI verde, a imagem é publicada no GitHub Container Registry:
+A cada push na `main` com o CI verde, a imagem é publicada no GitHub Container Registry (quando a variável de repositório `GHCR_PUBLISH` está como `true`):
 
 ```bash
 docker pull ghcr.io/matheus-henrique-santos/doc-forge:latest      # última da main
