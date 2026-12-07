@@ -109,6 +109,18 @@ jobs:
           jq -e '.template == {"name":"recibo","version":1} and .filename == "recibo-v1.pdf"' t.json
           test "$(curl -s -o err.json -w '%{http_code}' localhost:8100/v1/renders -H "$H" -H "$J" -d '{"template":"recibo","data":{}}')" = 422
           jq -e '.code == "missing_variable"' err.json
+      - name: Juntar, carimbar e dividir os PDFs gerados
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer df_dev_matheus_123'
+          J='content-type: application/json'
+          jq -n --arg a "$(jq -r .id r.json)" --arg b "$(jq -r .id t.json)" '{files: [$a, $b], filename: "pacote"}' > merge.json
+          curl -fsS localhost:8100/v1/pdf/merge -H "$H" -H "$J" -d @merge.json | tee m.json
+          jq -e '.pages == 2 and .source == "transform"' m.json
+          jq -n --arg f "$(jq -r .id m.json)" '{file: $f, text: "CÓPIA", position: "diagonal"}' > stamp.json
+          curl -fsS localhost:8100/v1/pdf/stamp -H "$H" -H "$J" -d @stamp.json | jq -e '.pages == 2'
+          jq -n --arg f "$(jq -r .id m.json)" '{file: $f, ranges: ["1", "2"]}' > split.json
+          curl -fsS localhost:8100/v1/pdf/split -H "$H" -H "$J" -d @split.json | jq -e '[.files[].pages] == [1, 1]'
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

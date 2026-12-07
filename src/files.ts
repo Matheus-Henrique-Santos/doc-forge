@@ -11,7 +11,7 @@ export interface FileRow {
   size_bytes: string;
   sha256: string;
   storage_key: string;
-  source: 'upload' | 'render';
+  source: 'upload' | 'render' | 'transform';
   pages: number | null;
   template_name: string | null;
   template_version: number | null;
@@ -31,7 +31,7 @@ export async function saveFile(
   conteudo: Buffer,
   tipo: AllowedType,
   nome: string,
-  extra: { source: 'upload' | 'render'; pages?: number | null; template?: { name: string; version: number } | null } = {
+  extra: { source: FileRow['source']; pages?: number | null; template?: { name: string; version: number } | null } = {
     source: 'upload',
   },
 ): Promise<FileRow> {

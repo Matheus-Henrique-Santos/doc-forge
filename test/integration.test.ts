@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import type { FastifyInstance } from 'fastify';
 import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
+import { PDFDocument } from 'pdf-lib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { createClient, seedDevClient } from '../src/clients.js';
@@ -63,7 +64,7 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
@@ -95,7 +96,7 @@ describe('saúde e autenticação', () => {
   it('GET /v1/me com a chave dev', async () => {
     const r = await app.inject({ method: 'GET', url: '/v1/me', headers: auth(DEV_KEY) });
     expect(r.statusCode).toBe(200);
-    expect(r.json()).toMatchObject({ name: 'Matheus', scopes: ['files:read', 'files:write', 'renders:write', 'templates:read', 'templates:write', 'admin'] });
+    expect(r.json()).toMatchObject({ name: 'Matheus', scopes: ['files:read', 'files:write', 'renders:write', 'templates:read', 'templates:write', 'pdf:write', 'admin'] });
   });
 
   it.each([
@@ -337,5 +338,60 @@ describe('templates versionados', () => {
     const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth(key), payload: { template: 'recibo', data: RECIBO.sampleData } });
     expect(r.statusCode).toBe(404);
     expect(r.json().code).toBe('template_not_found');
+  });
+});
+
+describe('juntar, dividir e carimbar', () => {
+  async function pdfCom(paginas: number, largura: number): Promise<Buffer> {
+    const doc = await PDFDocument.create();
+    for (let i = 0; i < paginas; i++) doc.addPage([largura + i, 842]);
+    return Buffer.from(await doc.save());
+  }
+  const post = (chave: string, url: string, payload: object) => app.inject({ method: 'POST', url, headers: auth(chave), payload });
+  const baixar = async (url: string) => PDFDocument.load(Buffer.from(await (await fetch(url)).arrayBuffer()));
+
+  it('junta na ordem pedida e guarda como transform', async () => {
+    const a = (await upload(DEV_KEY, await pdfCom(1, 300), 'capa.pdf')).json().id;
+    const b = (await upload(DEV_KEY, await pdfCom(2, 500), 'corpo.pdf')).json().id;
+    const r = await post(DEV_KEY, '/v1/pdf/merge', { files: [a, b], filename: 'contrato' });
+    expect(r.statusCode).toBe(201);
+    expect(r.json()).toMatchObject({ filename: 'contrato.pdf', source: 'transform', pages: 3 });
+    expect((await baixar(r.json().downloadUrl)).getPages().map((p) => p.getWidth())).toEqual([300, 500, 501]);
+  });
+
+  it('divide por faixas; faixa fora do documento → 422', async () => {
+    const id = (await upload(DEV_KEY, await pdfCom(5, 100), 'laudo.pdf')).json().id;
+    const r = await post(DEV_KEY, '/v1/pdf/split', { file: id, ranges: ['1-2', '5'] });
+    expect(r.statusCode).toBe(201);
+    expect(r.json().files.map((f: { range: string; pages: number; filename: string }) => [f.range, f.pages, f.filename])).toEqual([
+      ['1-2', 2, 'laudo-p1-2.pdf'],
+      ['5', 1, 'laudo-p5.pdf'],
+    ]);
+    const ruim = await post(DEV_KEY, '/v1/pdf/split', { file: id, ranges: ['4-9'] });
+    expect(ruim.statusCode).toBe(422);
+    expect(ruim.json()).toMatchObject({ code: 'invalid_range', range: '4-9' });
+  });
+
+  it('carimba com acento e mantém as páginas', async () => {
+    const id = (await upload(DEV_KEY, await pdfCom(2, 595), 'orcamento.pdf')).json().id;
+    const r = await post(DEV_KEY, '/v1/pdf/stamp', { file: id, text: 'CÓPIA — sem valor fiscal', position: 'diagonal' });
+    expect(r.statusCode).toBe(201);
+    expect(r.json()).toMatchObject({ filename: 'orcamento-carimbado.pdf', pages: 2 });
+    expect((await baixar(r.json().downloadUrl)).getPageCount()).toBe(2);
+  });
+
+  it('imagem não é PDF; arquivo de outro cliente → 404; sem escopo → 403', async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const img = (await upload(DEV_KEY, png, 'foto.png')).json().id;
+    const pdf = (await upload(DEV_KEY, await pdfCom(1, 595))).json().id;
+    const r = await post(DEV_KEY, '/v1/pdf/merge', { files: [pdf, img] });
+    expect(r.statusCode).toBe(422);
+    expect(r.json()).toMatchObject({ code: 'not_a_pdf', fileId: img });
+
+    const { key } = await createClient(db, 'Vizinho', ['pdf:write']);
+    const alheio = await post(key, '/v1/pdf/stamp', { file: pdf, text: 'meu' });
+    expect(alheio.statusCode).toBe(404);
+    const { key: semEscopo } = await createClient(db, 'SóLeitura', ['files:read']);
+    expect((await post(semEscopo, '/v1/pdf/stamp', { file: pdf, text: 'x' })).statusCode).toBe(403);
   });
 });

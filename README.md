@@ -2,7 +2,7 @@
 
 API de documentos para plugar em vários sistemas: guarda arquivos com segurança e, nas próximas fases, gera PDF a partir de HTML/templates, junta, divide, comprime e carimba PDFs. Cada sistema (oficina, clínica, gestão de compras…) usa a própria chave de API e só enxerga os próprios arquivos.
 
-> Status: **fases A a C** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium e templates versionados). Roadmap abaixo.
+> Status: **fases A a D1** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium, templates versionados e juntar/dividir/carimbar). Roadmap abaixo.
 
 ## Por que existe
 
@@ -35,6 +35,9 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | PUT | `/v1/templates/{name}` | `templates:write` | Cria/atualiza template (nova versão só se mudou: `201`; igual: `200`) |
 | GET | `/v1/templates/{name}` | `templates:read` | Última versão (`/versions/{n}` para uma específica) |
 | POST | `/v1/templates/{name}/preview` | `templates:read` | HTML aplicado aos dados (ou ao `sampleData`), para conferir antes do PDF |
+| POST | `/v1/pdf/merge` | `pdf:write` | Junta de 2 a 20 PDFs na ordem enviada (`{"files": [id, id], "filename"?}`) |
+| POST | `/v1/pdf/split` | `pdf:write` | Um PDF por faixa (`{"file": id, "ranges": ["1-3", "5"]}`) |
+| POST | `/v1/pdf/stamp` | `pdf:write` | Carimba texto em todas as páginas (`position`: `header`, `footer`, `diagonal`) |
 
 Arquivo de outro cliente responde `404` (não revela que existe). Códigos de erro: `unauthorized` (401), `forbidden` (403), `file_not_found` (404), `file_too_large` (413), `unsupported_file_type` e `unsupported_media_type` (415), `missing_file`, `empty_file` e `invalid_request` (400); no render, `html_too_large` (413), `too_many_pages` e `render_timeout` (422) e `renderer_busy` (503, tente de novo).
 
@@ -83,6 +86,8 @@ curl -s http://localhost:8100/v1/renders \
   -H 'Authorization: Bearer df_dev_matheus_123' -H 'content-type: application/json' \
   -d '{"template": "recibo", "data": {"numero": 42, "cliente": "Bia", "total": 99000, "emitidoEm": "2026-12-06T15:00:00Z"}}'
 ```
+
+As operações de PDF trabalham sobre arquivos já guardados (upload, render ou outra operação) e geram arquivos novos (`source: "transform"`); o original nunca muda. Limite de 500 páginas no resultado. Códigos: `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` (carimbo com emoji) e `too_many_pages` (422).
 
 Helpers: `{{money centavos}}` → `R$ 1.234,56` (inteiro em centavos), `{{date iso}}` → `06/12/2026` e `{{date iso "datetime"}}` → `06/12/2026, 12:00` (fuso America/Sao_Paulo), `{{upper texto}}`. Partials e acesso a protótipos ficam desligados. Códigos: `invalid_template`, `missing_variable`, `invalid_helper_argument` (422), `template_not_found` (404), `template_too_large` (413, limite 512 KB).
 
@@ -138,7 +143,8 @@ npm test
 - [x] **A** — base do serviço, chave de API multi-cliente, armazenamento com URL assinada, Docker e CI
 - [x] **B** — HTML → PDF com Chromium headless (sem rede externa, timeout, limite de páginas)
 - [x] **C** — templates versionados (Handlebars + CSS) e prévia
-- [ ] **D** — juntar, dividir, comprimir e carimbar PDFs
+- [x] **D1** — juntar, dividir e carimbar PDFs
+- [ ] **D2** — comprimir PDFs (Ghostscript)
 - [ ] **E** — imagens → PDF
 - [ ] **F** — fila, webhooks assinados (HMAC) e retenção
 - [ ] **G** — OpenAPI, SDKs (Laravel e TypeScript)

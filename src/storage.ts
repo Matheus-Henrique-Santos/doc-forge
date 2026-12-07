@@ -10,6 +10,7 @@ import type { Config } from './config.js';
 
 export interface Storage {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
+  get(key: string): Promise<Buffer>;
   signedDownloadUrl(key: string, filename: string, ttlSeconds: number): Promise<string>;
   ping(): Promise<boolean>;
   ensureBucket(): Promise<void>;
@@ -35,6 +36,10 @@ export function createS3Storage(config: Config): Storage {
   return {
     async put(key, body, contentType) {
       await interno.send(new PutObjectCommand({ Bucket, Key: key, Body: body, ContentType: contentType }));
+    },
+    async get(key) {
+      const resposta = await interno.send(new GetObjectCommand({ Bucket, Key: key }));
+      return Buffer.from(await resposta.Body!.transformToByteArray());
     },
     async signedDownloadUrl(key, filename, ttlSeconds) {
       const comando = new GetObjectCommand({

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 
-export const SCOPES = ['files:read', 'files:write', 'renders:write', 'templates:read', 'templates:write', 'admin'] as const;
+export const SCOPES = ['files:read', 'files:write', 'renders:write', 'templates:read', 'templates:write', 'pdf:write', 'admin'] as const;
 export type Scope = (typeof SCOPES)[number];
 
 export const DEV_KEY = 'df_dev_matheus_123';

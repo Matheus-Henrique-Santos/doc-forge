@@ -16,6 +16,7 @@ function montar(opcoes: { bancoNoAr: boolean; armazenamentoNoAr: boolean }) {
   } as unknown as Db;
   const storage: Storage = {
     put: async () => undefined,
+    get: async () => Buffer.alloc(0),
     signedDownloadUrl: async () => 'http://s3/x',
     ping: async () => opcoes.armazenamentoNoAr,
     ensureBucket: async () => undefined,

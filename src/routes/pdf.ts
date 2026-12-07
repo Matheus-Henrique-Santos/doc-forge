@@ -1,0 +1,98 @@
+import type { FastifyPluginAsync } from 'fastify';
+import type { ZodTypeProvider } from 'fastify-type-provider-zod';
+import type { PDFDocument } from 'pdf-lib';
+import { z } from 'zod';
+import { authenticate, requireScope } from '../auth.js';
+import type { Deps } from '../app.js';
+import { presentFile, saveFile, type FileRow } from '../files.js';
+import { safeFilename } from '../filetype.js';
+import { loadPdf, mergePdfs, splitPdf, stampPdf } from '../pdf/tools.js';
+import { ProblemError } from '../problem.js';
+
+const nomePdf = (nome: string | undefined, padrao: string) =>
+  safeFilename(nome ? (nome.toLowerCase().endsWith('.pdf') ? nome : `${nome}.pdf`) : padrao, 'application/pdf');
+
+export function pdfRoutes(deps: Deps): FastifyPluginAsync {
+  const { db, storage } = deps;
+
+  /** Carrega um PDF do próprio cliente; de outro cliente ou inexistente → 404. */
+  async function carregar(clientId: string, id: string): Promise<{ linha: FileRow; doc: PDFDocument }> {
+    const { rows } = await db.query<FileRow>('SELECT * FROM files WHERE id = $1 AND client_id = $2', [id, clientId]);
+    const linha = rows[0];
+    if (!linha) throw new ProblemError(404, 'file_not_found', `Arquivo ${id} não encontrado.`, { fileId: id });
+    if (linha.content_type !== 'application/pdf') {
+      throw new ProblemError(422, 'not_a_pdf', `O arquivo ${id} é ${linha.content_type}, não PDF.`, { fileId: id });
+    }
+    return { linha, doc: await loadPdf(await storage.get(linha.storage_key), `O arquivo ${id}`) };
+  }
+
+  return async (instancia) => {
+    const app = instancia.withTypeProvider<ZodTypeProvider>();
+    app.addHook('onRequest', authenticate(db));
+    const escopo = { preHandler: requireScope('pdf:write') };
+
+    app.post(
+      '/v1/pdf/merge',
+      {
+        ...escopo,
+        schema: { body: z.object({ files: z.array(z.uuid()).min(2).max(20), filename: z.string().max(200).optional() }).strict() },
+      },
+      async (request, reply) => {
+        const docs = [];
+        for (const id of request.body.files) docs.push((await carregar(request.client.id, id)).doc);
+        const { pdf, pages } = await mergePdfs(docs);
+        const linha = await saveFile(deps, request.client.id, pdf, 'application/pdf', nomePdf(request.body.filename, 'juntado.pdf'), {
+          source: 'transform',
+          pages,
+        });
+        return reply.code(201).header('location', `/v1/files/${linha.id}`).send(await presentFile(deps, linha));
+      },
+    );
+
+    app.post(
+      '/v1/pdf/split',
+      { ...escopo, schema: { body: z.object({ file: z.uuid(), ranges: z.array(z.string().max(11)).min(1).max(50) }).strict() } },
+      async (request, reply) => {
+        const { linha, doc } = await carregar(request.client.id, request.body.file);
+        const base = linha.filename.replace(/\.pdf$/i, '');
+        const partes = await splitPdf(doc, request.body.ranges);
+        const arquivos = [];
+        for (const parte of partes) {
+          const salvo = await saveFile(deps, request.client.id, parte.pdf, 'application/pdf', nomePdf(`${base}-p${parte.range}`, 'parte.pdf'), {
+            source: 'transform',
+            pages: parte.pages,
+          });
+          arquivos.push({ range: parte.range, ...(await presentFile(deps, salvo)) });
+        }
+        return reply.code(201).send({ files: arquivos });
+      },
+    );
+
+    app.post(
+      '/v1/pdf/stamp',
+      {
+        ...escopo,
+        schema: {
+          body: z
+            .object({
+              file: z.uuid(),
+              text: z.string().trim().min(1).max(200),
+              position: z.enum(['header', 'footer', 'diagonal']).default('footer'),
+              filename: z.string().max(200).optional(),
+            })
+            .strict(),
+        },
+      },
+      async (request, reply) => {
+        const { linha, doc } = await carregar(request.client.id, request.body.file);
+        const { pdf, pages } = await stampPdf(doc, request.body.text, request.body.position);
+        const padrao = linha.filename.replace(/\.pdf$/i, '') + '-carimbado.pdf';
+        const salvo = await saveFile(deps, request.client.id, pdf, 'application/pdf', nomePdf(request.body.filename, padrao), {
+          source: 'transform',
+          pages,
+        });
+        return reply.code(201).header('location', `/v1/files/${salvo.id}`).send(await presentFile(deps, salvo));
+      },
+    );
+  };
+}
