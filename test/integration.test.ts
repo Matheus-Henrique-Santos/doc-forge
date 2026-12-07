@@ -431,8 +431,9 @@ describe('imagens → PDF', () => {
 describe('comprimir PDF', () => {
   it.skipIf(process.env['REQUIRE_GHOSTSCRIPT'] !== '1')('gera arquivo novo menor e informa os tamanhos; de outro cliente → 404', async () => {
     const doc = await PDFDocument.create();
-    const foto = await doc.embedPng(pngRuidoso(1000, 1000));
-    doc.addPage([595, 842]).drawImage(foto, { x: 0, y: 0, width: 595, height: 595 });
+    // 500 px em 200 pt ≈ 180 dpi (cabe no limite de upload de 1 MB dos testes); "screen" reamostra para 72 dpi.
+    const foto = await doc.embedPng(pngRuidoso(500, 500));
+    doc.addPage([595, 842]).drawImage(foto, { x: 100, y: 300, width: 200, height: 200 });
     const original = Buffer.from(await doc.save());
     const id = (await upload(DEV_KEY, original, 'digitalizado.pdf')).json().id;
 
