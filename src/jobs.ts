@@ -2,6 +2,7 @@ import type { Deps } from './app.js';
 import { presentFile, saveFile, sweepExpiredFiles, type FileRow } from './files.js';
 import { ProblemError } from './problem.js';
 import type { RenderOptions } from './render/renderer.js';
+import { deliverDue } from './webhooks.js';
 
 /** Tudo o que o worker precisa para gerar o PDF: o template já foi aplicado na hora do pedido. */
 export interface RenderPayload {
@@ -81,13 +82,25 @@ export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise
   return rows[0];
 }
 
+/**
+ * Grava o resultado e, se o trabalho terminou, agenda os webhooks do cliente na MESMA instrução
+ * (CTE): ou os dois acontecem, ou nenhum — não há job concluído sem aviso nem aviso sem job.
+ */
 async function concluir(deps: Pick<Deps, 'db'>, id: string, campos: { status: JobRow['status']; fileId?: string; error?: JobRow['error'] }) {
-  const final = campos.status === 'succeeded' || campos.status === 'failed';
+  const evento = campos.status === 'succeeded' ? 'render.completed' : campos.status === 'failed' ? 'render.failed' : null;
   await deps.db.query(
-    `UPDATE jobs SET status = $2, file_id = COALESCE($3, file_id), error = $4, locked_until = NULL,
-            finished_at = CASE WHEN $5 THEN now() ELSE NULL END
-      WHERE id = $1`,
-    [id, campos.status, campos.fileId ?? null, campos.error ? JSON.stringify(campos.error) : null, final],
+    `WITH j AS (
+       UPDATE jobs SET status = $2, file_id = COALESCE($3, file_id), error = $4, locked_until = NULL,
+              finished_at = CASE WHEN $5::text IS NOT NULL THEN now() ELSE NULL END
+        WHERE id = $1
+        RETURNING id, client_id, status, file_id, error, finished_at)
+     INSERT INTO webhook_deliveries (webhook_id, event, payload)
+     SELECT w.id, $5::text,
+            jsonb_build_object('createdAt', j.finished_at,
+              'data', jsonb_build_object('job', jsonb_build_object('id', j.id, 'status', j.status, 'fileId', j.file_id, 'error', j.error)))
+       FROM j JOIN webhooks w ON w.client_id = j.client_id AND w.active AND $5::text = ANY (w.events)
+      WHERE $5::text IS NOT NULL`,
+    [id, campos.status, campos.fileId ?? null, campos.error ? JSON.stringify(campos.error) : null, evento],
   );
 }
 
@@ -130,6 +143,11 @@ export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) =
         while (!parado && (await runOnce(deps, JOBS_LEASE_MS)));
       } catch (erro) {
         log('falha ao processar a fila', erro);
+      }
+      try {
+        while (!parado && (await deliverDue(deps)) > 0);
+      } catch (erro) {
+        log('falha ao entregar webhooks', erro);
       }
       await new Promise((r) => setTimeout(r, JOBS_POLL_MS));
     }

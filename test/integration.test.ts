@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { createServer, type IncomingHttpHeaders } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import type { FastifyInstance } from 'fastify';
 import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
@@ -12,6 +14,7 @@ import { DEV_KEY } from '../src/keys.js';
 import { createChromiumRenderer, type PdfRenderer } from '../src/render/renderer.js';
 import { sweepExpiredFiles } from '../src/files.js';
 import { claimJob, runOnce } from '../src/jobs.js';
+import { deliverDue, sign } from '../src/webhooks.js';
 import { createS3Storage } from '../src/storage.js';
 import { pngRuidoso } from './support/png.js';
 
@@ -68,7 +71,7 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
@@ -519,5 +522,75 @@ describe('retenção', () => {
     expect(await sweepExpiredFiles(deps)).toBeGreaterThanOrEqual(1);
     expect((await db.query('SELECT 1 FROM files WHERE id = $1', [corpo.id])).rowCount).toBe(0);
     await expect(deps.storage.get(rows[0]!.storage_key)).rejects.toThrow();
+  });
+});
+
+describe('webhooks', () => {
+  const recebidos: Array<{ headers: IncomingHttpHeaders; corpo: string }> = [];
+  let respostaStatus = 204;
+  const servidor = createServer((req, res) => {
+    let corpo = '';
+    req.on('data', (c) => (corpo += c));
+    req.on('end', () => {
+      recebidos.push({ headers: req.headers, corpo });
+      res.writeHead(respostaStatus).end();
+    });
+  });
+  let base = '';
+
+  beforeAll(async () => {
+    await new Promise<void>((r) => servidor.listen(0, '127.0.0.1', r));
+    base = `http://127.0.0.1:${(servidor.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((r) => servidor.close(() => r())));
+
+  const req = (chave: string, method: 'GET' | 'POST' | 'DELETE', url: string, payload?: object) =>
+    app.inject({ method, url, headers: auth(chave), ...(payload ? { payload } : {}) });
+
+  it('job concluído gera entrega assinada; 5xx fica pendente para nova tentativa', async () => {
+    while (await runOnce(deps, 60_000));
+    const { key } = await createClient(db, 'Sistema com webhook', ['renders:write']);
+    const criado = await req(key, 'POST', '/v1/webhooks', { url: `${base}/hooks/docforge` });
+    expect(criado.statusCode).toBe(201);
+    const { id, secret, events } = criado.json();
+    expect(secret).toMatch(/^whsec_/);
+    expect(events).toEqual(['render.completed', 'render.failed']);
+    expect((await req(key, 'GET', '/v1/webhooks')).json().webhooks[0]).not.toHaveProperty('secret');
+
+    const job = (await req(key, 'POST', '/v1/renders', { html: '<p>com aviso</p>', async: true })).json();
+    expect(await runOnce(deps, 60_000)).toBe(true);
+    expect(await deliverDue(deps)).toBe(1);
+
+    expect(recebidos).toHaveLength(1);
+    const { headers, corpo } = recebidos[0]!;
+    const evento = JSON.parse(corpo);
+    expect(evento).toMatchObject({ event: 'render.completed', data: { job: { id: job.id, status: 'succeeded' } } });
+    expect(evento.data.job.fileId).toEqual(expect.any(String));
+    const t = Number(/t=(\d+)/.exec(String(headers['docforge-signature']))![1]);
+    expect(headers['docforge-signature']).toBe(sign(secret, corpo, t));
+    expect(headers['docforge-event']).toBe('render.completed');
+
+    respostaStatus = 500;
+    await req(key, 'POST', '/v1/renders', { html: '<div style="break-after: page">p</div>'.repeat(60), async: true });
+    await runOnce(deps, 60_000);
+    expect(await deliverDue(deps)).toBe(1);
+    expect(await deliverDue(deps)).toBe(0); // a próxima tentativa fica para depois
+    const entregas = (await req(key, 'GET', `/v1/webhooks/${id}/deliveries`)).json().deliveries;
+    expect(entregas.map((d: { event: string; status: string; attempts: number; lastStatus: number }) => [d.event, d.status, d.attempts, d.lastStatus])).toEqual([
+      ['render.failed', 'pending', 1, 500],
+      ['render.completed', 'delivered', 1, 204],
+    ]);
+    expect(Date.parse(entregas[0].nextAttemptAt)).toBeGreaterThan(Date.now() + 20_000);
+
+    // desativado: novos jobs não geram entrega
+    expect((await req(key, 'DELETE', `/v1/webhooks/${id}`)).statusCode).toBe(204);
+    await req(key, 'POST', '/v1/renders', { html: '<p>sem aviso</p>', async: true });
+    await runOnce(deps, 60_000);
+    expect((await db.query('SELECT count(*)::int AS n FROM webhook_deliveries WHERE webhook_id = $1', [id])).rows[0].n).toBe(2);
+
+    const { key: vizinho } = await createClient(db, 'Vizinho webhooks', ['renders:write']);
+    expect((await req(vizinho, 'GET', `/v1/webhooks/${id}/deliveries`)).statusCode).toBe(404);
+    expect((await req(vizinho, 'DELETE', `/v1/webhooks/${id}`)).statusCode).toBe(404);
+    expect((await req(vizinho, 'POST', '/v1/webhooks', { url: 'ftp://x.test/a' })).statusCode).toBe(400);
   });
 });

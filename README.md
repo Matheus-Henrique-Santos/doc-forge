@@ -2,7 +2,7 @@
 
 API de documentos para plugar em vários sistemas: guarda arquivos com segurança e, nas próximas fases, gera PDF a partir de HTML/templates, junta, divide, comprime e carimba PDFs. Cada sistema (oficina, clínica, gestão de compras…) usa a própria chave de API e só enxerga os próprios arquivos.
 
-> Status: **fases A a F1** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium, templates versionados, juntar/dividir/carimbar/comprimir, imagens → PDF, render assíncrono e retenção). Roadmap abaixo.
+> Status: **fases A a F** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium, templates versionados, juntar/dividir/carimbar/comprimir, imagens → PDF, render assíncrono com webhooks e retenção). Roadmap abaixo.
 
 ## Por que existe
 
@@ -33,6 +33,10 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | GET | `/v1/files/{id}` | `files:read` | Metadados + `downloadUrl` assinada (15 min) |
 | POST | `/v1/renders` | `renders:write` | HTML ou template + dados → PDF; o PDF vira um arquivo (`source: "render"`, `pages`, `template`); com `"async": true` responde `202` e entra na fila |
 | GET | `/v1/jobs/{id}` | `renders:write` | Situação do render assíncrono: `queued`, `running`, `succeeded` (com `file`) ou `failed` (com `error`) |
+| POST | `/v1/webhooks` | `renders:write` | Cadastra URL para `render.completed` / `render.failed`; devolve o `secret` (só nesta resposta) |
+| GET | `/v1/webhooks` | `renders:write` | Webhooks do cliente (sem o segredo) |
+| DELETE | `/v1/webhooks/{id}` | `renders:write` | Desativa |
+| GET | `/v1/webhooks/{id}/deliveries` | `renders:write` | Últimas 50 entregas: situação, tentativas, último HTTP e próxima tentativa |
 | PUT | `/v1/templates/{name}` | `templates:write` | Cria/atualiza template (nova versão só se mudou: `201`; igual: `200`) |
 | GET | `/v1/templates/{name}` | `templates:read` | Última versão (`/versions/{n}` para uma específica) |
 | POST | `/v1/templates/{name}/preview` | `templates:read` | HTML aplicado aos dados (ou ao `sampleData`), para conferir antes do PDF |
@@ -94,7 +98,15 @@ As operações de PDF trabalham sobre arquivos já guardados (upload, render ou 
 
 Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. Códigos: `not_an_image` e `invalid_image` (422).
 
-Render assíncrono: erros de dados (template inexistente, variável faltando, HTML grande demais) voltam na hora, como no síncrono; o PDF é gerado por um worker no próprio processo, com a fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`, sem Redis). Erro de render (`too_many_pages`, `render_timeout`) termina o trabalho como `failed`; falha inesperada tenta até 3 vezes, e um trabalho preso por um processo que caiu volta para a fila quando a lease vence. Consulte `GET /v1/jobs/{id}` até `succeeded` (webhooks na fase F2).
+Render assíncrono: erros de dados (template inexistente, variável faltando, HTML grande demais) voltam na hora, como no síncrono; o PDF é gerado por um worker no próprio processo, com a fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`, sem Redis). Erro de render (`too_many_pages`, `render_timeout`) termina o trabalho como `failed`; falha inesperada tenta até 3 vezes, e um trabalho preso por um processo que caiu volta para a fila quando a lease vence. Consulte `GET /v1/jobs/{id}` ou receba um webhook.
+
+Webhooks: quando um trabalho termina, a entrega é gravada na mesma instrução SQL que conclui o trabalho (nunca se perde um aviso) e enviada pelo worker como `POST` JSON `{"id", "event", "createdAt", "data": {"job": {"id", "status", "fileId", "error"}}}`. Respostas 2xx contam como entregue; qualquer outra coisa tenta de novo com espera dobrando (30 s, 1 min, 2 min…) até 8 tentativas. Confira a origem pelo cabeçalho `DocForge-Signature: t=<unix>,v1=<hex>`, onde `v1 = HMAC-SHA256(secret, "<t>.<corpo cru>")`, e recuse `t` com mais de 5 minutos de diferença. Em produção a URL precisa ser `https`. Exemplo em PHP:
+
+```php
+[$t, $v1] = sscanf($request->header('DocForge-Signature'), 't=%d,v1=%s');
+$ok = abs(time() - $t) <= 300
+    && hash_equals(hash_hmac('sha256', $t . '.' . $request->getContent(), config('services.doc_forge.webhook_secret')), $v1);
+```
 
 Retenção: todo arquivo tem `expiresAt` (`FILE_RETENTION_DAYS`, padrão 30 dias). Vencido, responde `404` e uma varredura periódica apaga o objeto e o registro.
 
@@ -158,7 +170,7 @@ npm test
 - [x] **D2** — comprimir PDFs (Ghostscript)
 - [x] **E** — imagens → PDF
 - [x] **F1** — render assíncrono (fila no PostgreSQL) e retenção de arquivos
-- [ ] **F2** — webhooks assinados (HMAC) com novas tentativas e histórico de entregas
+- [x] **F2** — webhooks assinados (HMAC) com novas tentativas e histórico de entregas
 - [ ] **G** — OpenAPI, SDKs (Laravel e TypeScript)
 - [ ] **H** — revisão de ponta a ponta
 

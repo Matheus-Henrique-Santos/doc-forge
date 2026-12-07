@@ -83,3 +83,14 @@ describe('configuração', () => {
     expect(() => loadConfig({})).toThrow(/DATABASE_URL/);
   });
 });
+
+describe('webhooks: assinatura e espera', () => {
+  it('assina "t.corpo" com HMAC-SHA256 e dobra a espera até o teto', async () => {
+    const { sign, backoffSeconds } = await import('../src/webhooks.js');
+    const { createHmac } = await import('node:crypto');
+    const esperado = createHmac('sha256', 'whsec_x').update('1700000000.{"a":1}').digest('hex');
+    expect(sign('whsec_x', '{"a":1}', 1_700_000_000)).toBe(`t=1700000000,v1=${esperado}`);
+    expect([1, 2, 3, 4].map(backoffSeconds)).toEqual([30, 60, 120, 240]);
+    expect(backoffSeconds(20)).toBe(21_600);
+  });
+});

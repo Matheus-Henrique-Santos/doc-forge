@@ -10,6 +10,7 @@ import { meRoutes } from './routes/me.js';
 import { rendersRoutes } from './routes/renders.js';
 import { templatesRoutes } from './routes/templates.js';
 import { pdfRoutes } from './routes/pdf.js';
+import { webhooksRoutes } from './routes/webhooks.js';
 import type { PdfRenderer } from './render/renderer.js';
 import type { Storage } from './storage.js';
 
@@ -75,5 +76,6 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
   await app.register(rendersRoutes(deps));
   await app.register(templatesRoutes(deps));
   await app.register(pdfRoutes(deps));
+  await app.register(webhooksRoutes(deps));
   return app;
 }
