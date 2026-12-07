@@ -3,7 +3,7 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { authenticate, requireScope } from '../auth.js';
 import type { Deps } from '../app.js';
-import { presentFile, saveFile, type FileRow } from '../files.js';
+import { findFile, presentFile, saveFile, type FileRow } from '../files.js';
 import { detectType, safeFilename } from '../filetype.js';
 import { ProblemError } from '../problem.js';
 
@@ -32,11 +32,7 @@ export function filesRoutes(deps: Deps): FastifyPluginAsync {
       '/v1/files/:id',
       { preHandler: requireScope('files:read'), schema: { params: z.object({ id: z.uuid() }) } },
       async (request) => {
-        const { rows } = await db.query<FileRow>('SELECT * FROM files WHERE id = $1 AND client_id = $2', [
-          request.params.id,
-          request.client.id,
-        ]);
-        const linha = rows[0];
+        const linha = await findFile(db, request.client.id, request.params.id);
         if (!linha) throw new ProblemError(404, 'file_not_found', 'Arquivo não encontrado.');
         return presentFile(deps, linha);
       },

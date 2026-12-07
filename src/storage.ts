@@ -1,5 +1,6 @@
 import {
   CreateBucketCommand,
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
   PutObjectCommand,
@@ -11,6 +12,7 @@ import type { Config } from './config.js';
 export interface Storage {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
   get(key: string): Promise<Buffer>;
+  delete(key: string): Promise<void>;
   signedDownloadUrl(key: string, filename: string, ttlSeconds: number): Promise<string>;
   ping(): Promise<boolean>;
   ensureBucket(): Promise<void>;
@@ -40,6 +42,9 @@ export function createS3Storage(config: Config): Storage {
     async get(key) {
       const resposta = await interno.send(new GetObjectCommand({ Bucket, Key: key }));
       return Buffer.from(await resposta.Body!.transformToByteArray());
+    },
+    async delete(key) {
+      await interno.send(new DeleteObjectCommand({ Bucket, Key: key }));
     },
     async signedDownloadUrl(key, filename, ttlSeconds) {
       const comando = new GetObjectCommand({

@@ -61,6 +61,7 @@ services:
       RENDER_TIMEOUT_MS: ${RENDER_TIMEOUT_MS:-15000}
       RENDER_MAX_PAGES: ${RENDER_MAX_PAGES:-50}
       RENDER_CONCURRENCY: ${RENDER_CONCURRENCY:-2}
+      FILE_RETENTION_DAYS: ${FILE_RETENTION_DAYS:-30}
     # O Chromium usa /dev/shm; o padrão de 64 MB do Docker quebra páginas grandes.
     shm_size: 512mb
     ports:

@@ -4,12 +4,14 @@ import type { FastifyInstance } from 'fastify';
 import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
 import { PDFDocument } from 'pdf-lib';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { buildApp } from '../src/app.js';
+import { buildApp, type Deps } from '../src/app.js';
 import { createClient, seedDevClient } from '../src/clients.js';
 import { loadConfig, type Config } from '../src/config.js';
 import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { createChromiumRenderer, type PdfRenderer } from '../src/render/renderer.js';
+import { sweepExpiredFiles } from '../src/files.js';
+import { claimJob, runOnce } from '../src/jobs.js';
 import { createS3Storage } from '../src/storage.js';
 import { pngRuidoso } from './support/png.js';
 
@@ -24,6 +26,7 @@ let db: Db;
 let app: FastifyInstance;
 let config: Config;
 let renderer: PdfRenderer;
+let deps: Deps;
 
 function upload(chave: string, conteudo: Buffer, nome = 'doc.pdf', campo = 'file') {
   const fronteira = '----docforge' + Math.random().toString(16).slice(2);
@@ -65,13 +68,14 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
   await seedDevClient(db);
   renderer = createChromiumRenderer({ timeoutMs: 15_000, maxPages: 50, concurrency: 2, maxQueue: 10, executablePath: process.env['CHROMIUM_PATH'] });
-  app = await buildApp({ config, db, storage, renderer });
+  deps = { config, db, storage, renderer };
+  app = await buildApp(deps);
 });
 
 afterAll(async () => {
@@ -446,5 +450,74 @@ describe('comprimir PDF', () => {
 
     const { key } = await createClient(db, 'Vizinho compressão', ['pdf:write']);
     expect((await app.inject({ method: 'POST', url: '/v1/pdf/compress', headers: auth(key), payload: { file: id } })).statusCode).toBe(404);
+  });
+});
+
+describe('render assíncrono', () => {
+  const pedir = (chave: string, payload: object) =>
+    app.inject({ method: 'POST', url: '/v1/renders', headers: auth(chave), payload: { ...payload, async: true } });
+  const consultar = (chave: string, id: string) => app.inject({ method: 'GET', url: `/v1/jobs/${id}`, headers: auth(chave) });
+  const drenar = async () => {
+    while (await runOnce(deps, 60_000));
+  };
+
+  it('202 na fila → worker gera → job succeeded com o arquivo', async () => {
+    await drenar();
+    const r = await pedir(DEV_KEY, { html: '<h1>Pedido 7</h1>', filename: 'pedido-7' });
+    expect(r.statusCode).toBe(202);
+    const job = r.json();
+    expect(job).toMatchObject({ status: 'queued', kind: 'render', attempts: 0, file: null, error: null });
+    expect(r.headers.location).toBe(`/v1/jobs/${job.id}`);
+
+    expect(await runOnce(deps, 60_000)).toBe(true);
+    const pronto = (await consultar(DEV_KEY, job.id)).json();
+    expect(pronto).toMatchObject({ status: 'succeeded', attempts: 1, error: null, file: { filename: 'pedido-7.pdf', source: 'render', pages: 1 } });
+    expect(pronto.finishedAt).not.toBeNull();
+  });
+
+  it('erros de dados saem na hora; erro de render vira failed sem nova tentativa', async () => {
+    const ruim = await pedir(DEV_KEY, { template: 'nao-existe', data: {} });
+    expect(ruim.statusCode).toBe(404);
+
+    const r = await pedir(DEV_KEY, { html: '<div style="break-after: page">p</div>'.repeat(60) });
+    expect(r.statusCode).toBe(202);
+    await drenar();
+    expect((await consultar(DEV_KEY, r.json().id)).json()).toMatchObject({ status: 'failed', attempts: 1, file: null, error: { code: 'too_many_pages' } });
+  });
+
+  it('dois workers nunca pegam o mesmo trabalho; lease vencida volta para a fila', async () => {
+    await drenar();
+    const id = (await pedir(DEV_KEY, { html: '<p>x</p>' })).json().id;
+    const [a, b] = await Promise.all([claimJob(deps, 60_000), claimJob(deps, 60_000)]);
+    expect([a?.id, b?.id].filter(Boolean)).toEqual([id]);
+    expect(await claimJob(deps, 60_000)).toBeUndefined();
+
+    await db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", [id]);
+    expect(await claimJob(deps, 60_000)).toMatchObject({ id, attempts: 2, status: 'running' });
+    await db.query("UPDATE jobs SET status = 'failed' WHERE id = $1", [id]);
+  });
+
+  it('trabalho de outro cliente → 404; sem escopo → 403', async () => {
+    const id = (await pedir(DEV_KEY, { html: '<p>meu</p>' })).json().id;
+    const { key } = await createClient(db, 'Vizinho jobs', ['renders:write']);
+    expect((await consultar(key, id)).statusCode).toBe(404);
+    const { key: leitor } = await createClient(db, 'Leitor jobs', ['files:read']);
+    expect((await consultar(leitor, id)).statusCode).toBe(403);
+    await drenar();
+  });
+});
+
+describe('retenção', () => {
+  it('arquivo vencido some da API e a varredura apaga objeto e linha', async () => {
+    const corpo = (await upload(DEV_KEY, PDF, 'antigo.pdf')).json();
+    const dias = (Date.parse(corpo.expiresAt) - Date.parse(corpo.createdAt)) / 86_400_000;
+    expect(Math.round(dias)).toBe(30);
+
+    const { rows } = await db.query<{ storage_key: string }>("UPDATE files SET expires_at = now() - interval '1 second' WHERE id = $1 RETURNING storage_key", [corpo.id]);
+    expect((await app.inject({ method: 'GET', url: `/v1/files/${corpo.id}`, headers: auth(DEV_KEY) })).statusCode).toBe(404);
+
+    expect(await sweepExpiredFiles(deps)).toBeGreaterThanOrEqual(1);
+    expect((await db.query('SELECT 1 FROM files WHERE id = $1', [corpo.id])).rowCount).toBe(0);
+    await expect(deps.storage.get(rows[0]!.storage_key)).rejects.toThrow();
   });
 });

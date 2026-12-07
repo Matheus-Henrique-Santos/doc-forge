@@ -16,6 +16,7 @@ export interface FileRow {
   template_name: string | null;
   template_version: number | null;
   created_at: Date;
+  expires_at: Date;
 }
 
 interface Deps {
@@ -26,7 +27,7 @@ interface Deps {
 
 /** Grava o conteúdo no armazenamento e os metadados no banco, sempre sob o prefixo do cliente. */
 export async function saveFile(
-  { db, storage }: Deps,
+  { db, storage, config }: Deps,
   clientId: string,
   conteudo: Buffer,
   tipo: AllowedType,
@@ -40,9 +41,12 @@ export async function saveFile(
   const sha256 = createHash('sha256').update(conteudo).digest('hex');
   await storage.put(chave, conteudo, tipo);
   const { rows } = await db.query<FileRow>(
-    `INSERT INTO files (id, client_id, filename, content_type, size_bytes, sha256, storage_key, source, pages, template_name, template_version)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
-    [id, clientId, nome, tipo, conteudo.length, sha256, chave, extra.source, extra.pages ?? null, extra.template?.name ?? null, extra.template?.version ?? null],
+    `INSERT INTO files (id, client_id, filename, content_type, size_bytes, sha256, storage_key, source, pages, template_name, template_version, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + make_interval(days => $12)) RETURNING *`,
+    [
+      id, clientId, nome, tipo, conteudo.length, sha256, chave, extra.source, extra.pages ?? null,
+      extra.template?.name ?? null, extra.template?.version ?? null, config.FILE_RETENTION_DAYS,
+    ],
   );
   return rows[0]!;
 }
@@ -59,7 +63,30 @@ export async function presentFile({ storage, config }: Deps, linha: FileRow) {
     pages: linha.pages,
     template: linha.template_name ? { name: linha.template_name, version: linha.template_version } : null,
     createdAt: linha.created_at.toISOString(),
+    expiresAt: linha.expires_at.toISOString(),
     downloadUrl: await storage.signedDownloadUrl(linha.storage_key, linha.filename, ttl),
     downloadUrlExpiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
   };
+}
+
+/** Busca um arquivo do cliente que ainda não expirou (expirado ou de outro cliente: undefined → 404). */
+export async function findFile(db: Db, clientId: string, id: string): Promise<FileRow | undefined> {
+  const { rows } = await db.query<FileRow>('SELECT * FROM files WHERE id = $1 AND client_id = $2 AND expires_at > now()', [id, clientId]);
+  return rows[0];
+}
+
+/** Apaga do armazenamento e do banco até `limite` arquivos vencidos; devolve quantos apagou. */
+export async function sweepExpiredFiles({ db, storage }: Pick<Deps, 'db' | 'storage'>, limite = 100): Promise<number> {
+  const { rows } = await db.query<Pick<FileRow, 'id' | 'storage_key'>>(
+    'SELECT id, storage_key FROM files WHERE expires_at <= now() ORDER BY expires_at LIMIT $1',
+    [limite],
+  );
+  let apagados = 0;
+  for (const linha of rows) {
+    // Objeto primeiro: se cair no meio, a linha continua e a próxima varredura tenta de novo.
+    await storage.delete(linha.storage_key);
+    await db.query('DELETE FROM files WHERE id = $1', [linha.id]);
+    apagados++;
+  }
+  return apagados;
 }

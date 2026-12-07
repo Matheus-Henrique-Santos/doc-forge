@@ -3,7 +3,8 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { authenticate, requireScope } from '../auth.js';
 import type { Deps } from '../app.js';
-import { presentFile, saveFile } from '../files.js';
+import { presentFile } from '../files.js';
+import { enqueueRender, findJob, presentJob, renderAndSave } from '../jobs.js';
 import { safeFilename } from '../filetype.js';
 import { ProblemError } from '../problem.js';
 import { renderTemplate } from '../templates/engine.js';
@@ -20,6 +21,7 @@ const corpo = z.object({
   version: z.number().int().min(1).optional(),
   data: z.record(z.string(), z.unknown()).optional(),
   filename: z.string().max(200).optional(),
+  async: z.boolean().default(false),
   options: z
     .object({
       format: z.enum(['A4', 'Letter', 'Legal']).default('A4'),
@@ -71,11 +73,26 @@ export function rendersRoutes(deps: Deps): FastifyPluginAsync {
         if (Buffer.byteLength(html, 'utf8') > MAX_HTML_BYTES) {
           throw new ProblemError(413, 'html_too_large', 'O HTML passa de 2 MB. Reduza imagens embutidas.');
         }
-        const { pdf, pages } = await deps.renderer.render(html, options);
         const base = filename ?? (origem ? `${origem.name}-v${origem.version}` : undefined);
         const nome = safeFilename(base?.toLowerCase().endsWith('.pdf') ? base : base && `${base}.pdf`, 'application/pdf');
-        const linha = await saveFile(deps, request.client.id, pdf, 'application/pdf', nome, { source: 'render', pages, template: origem });
+        const pedido = { html, options, filename: nome, template: origem };
+        if (request.body.async) {
+          // Erros de dados (template, variável, tamanho) já saíram acima; o worker só gera e guarda.
+          const job = await enqueueRender(deps, request.client.id, pedido);
+          return reply.code(202).header('location', `/v1/jobs/${job.id}`).send(await presentJob(deps, job));
+        }
+        const linha = await renderAndSave(deps, request.client.id, pedido);
         return reply.code(201).header('location', `/v1/files/${linha.id}`).send(await presentFile(deps, linha));
+      },
+    );
+
+    app.get(
+      '/v1/jobs/:id',
+      { preHandler: requireScope('renders:write'), schema: { params: z.object({ id: z.uuid() }) } },
+      async (request) => {
+        const job = await findJob(deps, request.client.id, request.params.id);
+        if (!job) throw new ProblemError(404, 'job_not_found', 'Trabalho não encontrado.');
+        return presentJob(deps, job);
       },
     );
   };

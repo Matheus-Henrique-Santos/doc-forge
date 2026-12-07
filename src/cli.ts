@@ -6,6 +6,7 @@ import { loadConfig } from './config.js';
 import { createPool, migrate } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
 import { createChromiumRenderer } from './render/renderer.js';
+import { startBackground } from './jobs.js';
 import { createS3Storage } from './storage.js';
 
 async function serve(): Promise<void> {
@@ -25,9 +26,12 @@ async function serve(): Promise<void> {
     maxQueue: config.RENDER_MAX_QUEUE,
     executablePath: config.CHROMIUM_PATH,
   });
-  const app = await buildApp({ config, db, storage, renderer }, { logger: true });
+  const deps = { config, db, storage, renderer };
+  const app = await buildApp(deps, { logger: true });
+  const fundo = startBackground(deps, (msg, erro) => (erro ? app.log.error({ err: erro }, msg) : app.log.info(msg)));
   const encerrar = async () => {
     await app.close();
+    await fundo.stop();
     await renderer.close();
     await db.end();
     process.exit(0);

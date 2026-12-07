@@ -147,6 +147,20 @@ jobs:
           jq -e '.pages == 2 and (.compressed | type) == "boolean" and .bytesAfter <= .bytesBefore' c.json
           curl -fsS "$(jq -r .downloadUrl c.json)" -o comprimido.pdf
           test "$(head -c 5 comprimido.pdf)" = "%PDF-"
+      - name: Render assíncrono pela fila
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer df_dev_matheus_123'
+          curl -fsS localhost:8100/v1/renders -H "$H" -H 'content-type: application/json' \
+            -d '{"html": "<h1>Fila</h1>", "filename": "fila", "async": true}' | tee job.json
+          jq -e '.status == "queued"' job.json
+          for _ in $(seq 1 30); do
+            curl -fsS "localhost:8100/v1/jobs/$(jq -r .id job.json)" -H "$H" > estado.json
+            jq -e '.status == "succeeded" or .status == "failed"' estado.json > /dev/null && break
+            sleep 1
+          done
+          cat estado.json
+          jq -e '.status == "succeeded" and .file.filename == "fila.pdf" and .file.expiresAt != null' estado.json
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

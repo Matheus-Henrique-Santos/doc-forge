@@ -4,7 +4,7 @@ import type { PDFDocument } from 'pdf-lib';
 import { z } from 'zod';
 import { authenticate, requireScope } from '../auth.js';
 import type { Deps } from '../app.js';
-import { presentFile, saveFile, type FileRow } from '../files.js';
+import { findFile, presentFile, saveFile, type FileRow } from '../files.js';
 import { safeFilename } from '../filetype.js';
 import { createGhostscriptCompressor } from '../pdf/compress.js';
 import { imagesToPdf, type ImageInput } from '../pdf/images.js';
@@ -24,8 +24,7 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
 
   /** Carrega um PDF do próprio cliente; de outro cliente ou inexistente → 404. */
   async function linhaDoCliente(clientId: string, id: string): Promise<FileRow> {
-    const { rows } = await db.query<FileRow>('SELECT * FROM files WHERE id = $1 AND client_id = $2', [id, clientId]);
-    const linha = rows[0];
+    const linha = await findFile(db, clientId, id);
     if (!linha) throw new ProblemError(404, 'file_not_found', `Arquivo ${id} não encontrado.`, { fileId: id });
     return linha;
   }

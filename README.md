@@ -2,7 +2,7 @@
 
 API de documentos para plugar em vários sistemas: guarda arquivos com segurança e, nas próximas fases, gera PDF a partir de HTML/templates, junta, divide, comprime e carimba PDFs. Cada sistema (oficina, clínica, gestão de compras…) usa a própria chave de API e só enxerga os próprios arquivos.
 
-> Status: **fases A a E** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium, templates versionados, juntar/dividir/carimbar/comprimir e imagens → PDF). Roadmap abaixo.
+> Status: **fases A a F1** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium, templates versionados, juntar/dividir/carimbar/comprimir, imagens → PDF, render assíncrono e retenção). Roadmap abaixo.
 
 ## Por que existe
 
@@ -31,7 +31,8 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | GET | `/v1/me` | qualquer | Cliente dono da chave e escopos |
 | POST | `/v1/files` | `files:write` | Envia PDF, PNG ou JPEG (multipart, campo `file`, até 20 MB) |
 | GET | `/v1/files/{id}` | `files:read` | Metadados + `downloadUrl` assinada (15 min) |
-| POST | `/v1/renders` | `renders:write` | HTML ou template + dados → PDF; o PDF vira um arquivo (`source: "render"`, `pages`, `template`) |
+| POST | `/v1/renders` | `renders:write` | HTML ou template + dados → PDF; o PDF vira um arquivo (`source: "render"`, `pages`, `template`); com `"async": true` responde `202` e entra na fila |
+| GET | `/v1/jobs/{id}` | `renders:write` | Situação do render assíncrono: `queued`, `running`, `succeeded` (com `file`) ou `failed` (com `error`) |
 | PUT | `/v1/templates/{name}` | `templates:write` | Cria/atualiza template (nova versão só se mudou: `201`; igual: `200`) |
 | GET | `/v1/templates/{name}` | `templates:read` | Última versão (`/versions/{n}` para uma específica) |
 | POST | `/v1/templates/{name}/preview` | `templates:read` | HTML aplicado aos dados (ou ao `sampleData`), para conferir antes do PDF |
@@ -93,6 +94,10 @@ As operações de PDF trabalham sobre arquivos já guardados (upload, render ou 
 
 Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. Códigos: `not_an_image` e `invalid_image` (422).
 
+Render assíncrono: erros de dados (template inexistente, variável faltando, HTML grande demais) voltam na hora, como no síncrono; o PDF é gerado por um worker no próprio processo, com a fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`, sem Redis). Erro de render (`too_many_pages`, `render_timeout`) termina o trabalho como `failed`; falha inesperada tenta até 3 vezes, e um trabalho preso por um processo que caiu volta para a fila quando a lease vence. Consulte `GET /v1/jobs/{id}` até `succeeded` (webhooks na fase F2).
+
+Retenção: todo arquivo tem `expiresAt` (`FILE_RETENTION_DAYS`, padrão 30 dias). Vencido, responde `404` e uma varredura periódica apaga o objeto e o registro.
+
 Comprimir devolve `compressed`, `bytesBefore` e `bytesAfter`; se o Ghostscript não conseguir diminuir, o arquivo novo é cópia do original (`compressed: false`). Roda com `-dSAFER` (o PDF não lê nem grava arquivos do servidor), sem shell, com tempo máximo (`COMPRESS_TIMEOUT_MS`, 60 s) e no máximo `COMPRESS_CONCURRENCY` (2) ao mesmo tempo. Códigos: `compress_failed` e `compress_timeout` (422), `compressor_busy` e `compressor_unavailable` (503).
 
 Helpers: `{{money centavos}}` → `R$ 1.234,56` (inteiro em centavos), `{{date iso}}` → `06/12/2026` e `{{date iso "datetime"}}` → `06/12/2026, 12:00` (fuso America/Sao_Paulo), `{{upper texto}}`. Partials e acesso a protótipos ficam desligados. Códigos: `invalid_template`, `missing_variable`, `invalid_helper_argument` (422), `template_not_found` (404), `template_too_large` (413, limite 512 KB).
@@ -152,7 +157,8 @@ npm test
 - [x] **D1** — juntar, dividir e carimbar PDFs
 - [x] **D2** — comprimir PDFs (Ghostscript)
 - [x] **E** — imagens → PDF
-- [ ] **F** — fila, webhooks assinados (HMAC) e retenção
+- [x] **F1** — render assíncrono (fila no PostgreSQL) e retenção de arquivos
+- [ ] **F2** — webhooks assinados (HMAC) com novas tentativas e histórico de entregas
 - [ ] **G** — OpenAPI, SDKs (Laravel e TypeScript)
 - [ ] **H** — revisão de ponta a ponta
 
