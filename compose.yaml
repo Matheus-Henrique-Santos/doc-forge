@@ -61,7 +61,15 @@ services:
       RENDER_TIMEOUT_MS: ${RENDER_TIMEOUT_MS:-15000}
       RENDER_MAX_PAGES: ${RENDER_MAX_PAGES:-50}
       RENDER_CONCURRENCY: ${RENDER_CONCURRENCY:-2}
+      RENDER_MAX_QUEUE: ${RENDER_MAX_QUEUE:-10}
+      COMPRESS_TIMEOUT_MS: ${COMPRESS_TIMEOUT_MS:-60000}
+      COMPRESS_CONCURRENCY: ${COMPRESS_CONCURRENCY:-2}
+      WEBHOOK_CONCURRENCY: ${WEBHOOK_CONCURRENCY:-4}
       FILE_RETENTION_DAYS: ${FILE_RETENTION_DAYS:-30}
+    # Webhooks para um servidor no seu PC: http://host.docker.internal:<porta> (Docker Desktop já resolve;
+    # no Docker Engine do Linux/WSL este mapeamento faz o mesmo).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # O Chromium usa /dev/shm; o padrão de 64 MB do Docker quebra páginas grandes.
     shm_size: 512mb
     ports:

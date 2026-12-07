@@ -13,7 +13,7 @@ import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { createChromiumRenderer, type PdfRenderer } from '../src/render/renderer.js';
 import { sweepExpiredFiles } from '../src/files.js';
-import { claimJob, runOnce } from '../src/jobs.js';
+import { claimJob, processJob, runOnce, startBackground } from '../src/jobs.js';
 import { deliverDue, sign } from '../src/webhooks.js';
 import { createS3Storage } from '../src/storage.js';
 import { ProblemError } from '../src/problem.js';
@@ -72,7 +72,7 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql', '007_job_backoff.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql', '007_job_backoff.sql', '008_job_lease_owner.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
@@ -501,6 +501,43 @@ describe('render assíncrono', () => {
     await db.query("UPDATE jobs SET status = 'failed' WHERE id = $1", [id]);
   });
 
+  it('lease vencida 3 vezes (worker cai sempre no mesmo documento) → failed com aviso, não volta para a fila', async () => {
+    await drenar();
+    const id = (await pedir(DEV_KEY, { html: '<p>venenoso</p>' })).json().id;
+    for (let i = 1; i <= 3; i++) {
+      expect(await claimJob(deps, 60_000)).toMatchObject({ id, attempts: i });
+      await db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", [id]);
+    }
+    expect(await claimJob(deps, 60_000)).toBeUndefined();
+    expect(await runOnce(deps, 60_000)).toBe(false);
+    const job = (await consultar(DEV_KEY, id)).json();
+    expect(job).toMatchObject({ status: 'failed', attempts: 3, file: null, error: { code: 'lease_expired' } });
+    expect(job.finishedAt).not.toBeNull();
+    expect((await db.query('SELECT locked_until, lease_token FROM jobs WHERE id = $1', [id])).rows[0]).toEqual({ locked_until: null, lease_token: null });
+  });
+
+  it('worker que perdeu a lease não conclui: o resultado fica com o novo dono', async () => {
+    await drenar();
+    const id = (await pedir(DEV_KEY, { html: '<p>lento</p>' })).json().id;
+    const lento = (await claimJob(deps, 60_000))!;
+    await db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", [id]);
+    const novo = (await claimJob(deps, 60_000))!;
+    expect(novo).toMatchObject({ id, attempts: 2 });
+    expect(novo.lease_token).not.toBe(lento.lease_token);
+
+    expect(await processJob(deps, lento)).toBe(false);
+    expect((await consultar(DEV_KEY, id)).json()).toMatchObject({ status: 'running', file: null });
+    // o PDF gerado pelo worker atrasado não fica órfão até a retenção: vence na hora
+    const { rows: ultimo } = await db.query<{ vencido: boolean }>(
+      'SELECT expires_at <= now() AS vencido FROM files WHERE client_id = $1 ORDER BY created_at DESC LIMIT 1',
+      [lento.client_id],
+    );
+    expect(ultimo[0]).toEqual({ vencido: true });
+
+    expect(await processJob(deps, novo)).toBe(true);
+    expect((await consultar(DEV_KEY, id)).json()).toMatchObject({ status: 'succeeded', attempts: 2 });
+  });
+
   it('erro transitório espera o backoff antes da nova tentativa (não queima as 3 de uma vez)', async () => {
     await drenar();
     const id = (await pedir(DEV_KEY, { html: '<p>soluço</p>' })).json().id;
@@ -623,6 +660,42 @@ describe('webhooks', () => {
     expect((await req(vizinho, 'DELETE', `/v1/webhooks/${id}`)).statusCode).toBe(404);
     expect((await req(vizinho, 'POST', '/v1/webhooks', { url: 'ftp://x.test/a' })).statusCode).toBe(400);
   });
+  it('render travado não segura os webhooks: laços separados no worker', async () => {
+    while (await runOnce(deps, 60_000));
+    respostaStatus = 204;
+    const { key } = await createClient(db, 'Sistema laço próprio', ['renders:write']);
+    const webhookId = (await req(key, 'POST', '/v1/webhooks', { url: `${base}/hooks/laco` })).json().id;
+    await db.query("UPDATE webhook_deliveries SET status = 'failed' WHERE status = 'pending'");
+
+    let soltar: () => void = () => undefined;
+    const original = deps.renderer.render;
+    deps.renderer.render = async (...args) => {
+      await new Promise<void>((r) => (soltar = r));
+      return original(...args);
+    };
+    const fundo = startBackground({ ...deps, config: { ...deps.config, JOBS_POLL_MS: 50 } }, () => undefined);
+    try {
+      await req(key, 'POST', '/v1/renders', { html: '<p>travado</p>', async: true });
+      await new Promise((r) => setTimeout(r, 300)); // o laço de jobs já pegou o trabalho e está preso nele
+      expect((await db.query("SELECT count(*)::int AS n FROM jobs WHERE client_id = (SELECT client_id FROM webhooks WHERE id = $1) AND status = 'running'", [webhookId])).rows[0].n).toBe(1);
+
+      const antes = recebidos.length;
+      await db.query(
+        `INSERT INTO webhook_deliveries (webhook_id, event, payload) VALUES ($1, 'render.completed', '{"createdAt": null, "data": {"job": {"id": "manual"}}}')`,
+        [webhookId],
+      );
+      const limite = Date.now() + 5000;
+      while (recebidos.length === antes && Date.now() < limite) await new Promise((r) => setTimeout(r, 50));
+      expect(recebidos.length).toBe(antes + 1);
+      expect(JSON.parse(recebidos.at(-1)!.corpo).data.job.id).toBe('manual');
+    } finally {
+      soltar();
+      deps.renderer.render = original;
+      await fundo.stop();
+      await req(key, 'DELETE', `/v1/webhooks/${webhookId}`);
+    }
+  });
+
   it('em produção recusa rede privada no cadastro e na entrega, sem tocar no destino', async () => {
     const producao: Deps = { ...deps, config: { ...deps.config, APP_ENV: 'production', WEBHOOKS_ALLOW_PRIVATE: undefined } };
     const appProd = await buildApp(producao);

@@ -1,4 +1,4 @@
-import { chromium, type Browser } from 'playwright';
+import { chromium, type Browser, type BrowserContext } from 'playwright';
 import { PDFDocument } from 'pdf-lib';
 import { ProblemError } from '../problem.js';
 
@@ -26,6 +26,8 @@ export interface RendererLimits {
   concurrency: number;
   maxQueue: number;
   executablePath?: string | undefined;
+  /** Só para testes: substitui o chromium.launch (ex.: navegador falso que falha). */
+  launch?: () => Promise<Browser>;
 }
 
 /** Semáforo simples com fila limitada: acima dela o pedido é recusado na hora. */
@@ -70,7 +72,7 @@ export function createChromiumRenderer(limites: RendererLimits): PdfRenderer {
 
   const obterNavegador = (): Promise<Browser> => {
     if (!navegador) {
-      navegador = chromium.launch({ executablePath: limites.executablePath }).then((b) => {
+      navegador = (limites.launch ? limites.launch() : chromium.launch({ executablePath: limites.executablePath })).then((b) => {
         b.on('disconnected', () => {
           navegador = null;
         });
@@ -86,11 +88,16 @@ export function createChromiumRenderer(limites: RendererLimits): PdfRenderer {
   return {
     async render(html, opcoes) {
       const liberar = await semaforo.adquirir();
-      const browser = await obterNavegador().catch((erro: unknown) => {
+      // Qualquer falha antes do try/finally abaixo (navegador não sobe, newContext falha por falta de
+      // memória ou navegador fechado) precisa devolver a vaga; senão o semáforo encolhe até travar tudo.
+      let contexto: BrowserContext;
+      try {
+        const browser = await obterNavegador();
+        contexto = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: 'block' });
+      } catch (erro) {
         liberar();
         throw erro;
-      });
-      const contexto = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: 'block' });
+      }
       let estourou = false;
       const relogio = setTimeout(() => {
         estourou = true;

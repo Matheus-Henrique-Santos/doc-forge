@@ -47,7 +47,7 @@ export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20,
       RETURNING d.id, d.event, d.payload, d.attempts, w.url, w.secret`,
     [limite],
   );
-  for (const entrega of rows) {
+  const enviar = async (entrega: DeliveryRow) => {
     const corpo = JSON.stringify({ id: entrega.id, event: entrega.event, ...(entrega.payload as object) });
     let status: number | null = null;
     let erro: string | null = null;
@@ -81,6 +81,14 @@ export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20,
         [entrega.id, esgotou ? 'failed' : 'pending', status, erro ?? `HTTP ${status}`, backoffSeconds(entrega.attempts)],
       );
     }
-  }
+  };
+  // Até WEBHOOK_CONCURRENCY entregas em paralelo: um destino lento não segura os outros clientes.
+  const fila = [...rows];
+  const concorrencia = Math.max(1, deps.config.WEBHOOK_CONCURRENCY ?? 4);
+  await Promise.all(
+    Array.from({ length: Math.min(concorrencia, fila.length) }, async () => {
+      for (let e = fila.shift(); e; e = fila.shift()) await enviar(e);
+    }),
+  );
   return rows.length;
 }

@@ -37,6 +37,8 @@ const esquema = z.object({
     .optional()
     .transform((v) => (v === undefined ? undefined : v === 'true' || v === '1')),
   COMPRESS_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(2),
+  /** Entregas de webhook enviadas ao mesmo tempo (laço próprio, separado da fila de renders). */
+  WEBHOOK_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(4),
 });
 
 export type Config = z.infer<typeof esquema>;
