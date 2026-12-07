@@ -1,6 +1,6 @@
 # doc-forge para Laravel
 
-Cliente fino do [doc-forge](../../README.md) para Laravel 11, 12 e 13 (PHP 8.2+): HTML/template → PDF, ferramentas de PDF e middleware que confere a assinatura dos webhooks.
+Cliente fino do [doc-forge](../../README.md) para Laravel 12 e 13 (PHP 8.2+): HTML/template → PDF, ferramentas de PDF e middleware que confere a assinatura dos webhooks.
 
 ## Instalação
 
