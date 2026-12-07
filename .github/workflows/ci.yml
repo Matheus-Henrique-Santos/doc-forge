@@ -38,6 +38,26 @@ jobs:
       - name: Auditoria de dependências de produção
         run: npm audit --omit=dev --audit-level=high
 
+  sdk-typescript:
+    name: SDK TypeScript
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Pacote contém só dist
+        run: npm pack --dry-run 2>&1 | tee pack.txt && grep -q 'dist/index.js' pack.txt && ! grep -q 'src/' pack.txt
+
   dev-scripts:
     name: Dev scripts
     runs-on: ubuntu-latest

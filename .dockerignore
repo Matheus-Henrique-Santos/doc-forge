@@ -4,3 +4,4 @@ dist
 .git
 coverage
 test
+sdk
