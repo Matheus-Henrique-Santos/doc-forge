@@ -232,3 +232,40 @@ jobs:
       - name: Logs em caso de falha
         if: failure()
         run: docker compose logs --tail=300
+
+  image:
+    name: Imagem no GHCR
+    # Em feat/* e fix/* só constrói e confere os rótulos; publicar é exclusivo da main.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    needs: [test, sdk-typescript, sdk-laravel, dev-scripts, smoke]
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/matheus-henrique-santos/doc-forge
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build com rótulos OCI
+        run: |
+          echo "TAG=sha-${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+          docker build \
+            --label org.opencontainers.image.source="${{ github.server_url }}/${{ github.repository }}" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --label org.opencontainers.image.licenses=MIT \
+            --label org.opencontainers.image.description="Documentos PDF por API: HTML para PDF, templates, merge, split e compressão" \
+            -t "$IMAGE:sha-${GITHUB_SHA::7}" -t "$IMAGE:latest" .
+          test "$(docker image inspect "$IMAGE:sha-${GITHUB_SHA::7}" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"
+          test "$(docker image inspect "$IMAGE:latest" --format '{{ .Config.User }}')" != ""
+      - name: Login no GHCR
+        if: github.ref == 'refs/heads/main'
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Publicar sha-<curto> e latest
+        if: github.ref == 'refs/heads/main'
+        run: docker push --all-tags "$IMAGE"
+      - name: Conferir o pull da imagem publicada
+        if: github.ref == 'refs/heads/main'
+        run: |
+          docker image rm "$IMAGE:$TAG" "$IMAGE:latest"
+          docker pull "$IMAGE:$TAG"
+          test "$(docker image inspect "$IMAGE:$TAG" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$GITHUB_SHA"

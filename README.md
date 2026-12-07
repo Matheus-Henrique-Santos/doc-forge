@@ -175,6 +175,17 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 
 Os dois transformam erros da API em exceções com o `code` estável (`missing_variable`, `too_many_pages`, …) e conferem a assinatura `DocForge-Signature` exatamente como o servidor a gera (testado no CI).
 
+## Imagem Docker
+
+A cada push na `main` com o CI verde, a imagem é publicada no GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/matheus-henrique-santos/doc-forge:latest      # última da main
+docker pull ghcr.io/matheus-henrique-santos/doc-forge:sha-<curto> # fixa num commit (recomendado em outro projeto)
+```
+
+Para usar em outro `compose.yaml`, troque o `build: .` do serviço `api` por `image: ghcr.io/matheus-henrique-santos/doc-forge:sha-<curto>` e mantenha as mesmas variáveis de ambiente do [`compose.yaml`](compose.yaml) deste repositório. A imagem roda como usuário não-root e traz o rótulo `org.opencontainers.image.revision` com o commit de origem.
+
 ## Rodar localmente
 
 Pré-requisito: Docker Desktop (no Windows, com o backend WSL2) ou Docker Engine no Linux/WSL. Não precisa de Node instalado.
