@@ -21,7 +21,7 @@ export function pngRuidoso(largura: number, altura: number, semente = 1): Buffer
     const inicio = y * (largura * 3 + 1);
     linhas[inicio] = 0; // filtro "none"
     for (let i = 1; i <= largura * 3; i++) {
-      s = (s * 1_103_515_245 + 12_345) >>> 0;
+      s = (Math.imul(s, 1_103_515_245) + 12_345) >>> 0;
       linhas[inicio + i] = s >>> 24;
     }
   }
