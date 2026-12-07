@@ -13,7 +13,7 @@ Enquanto o pacote não está no Packagist, clone o doc-forge ao lado do projeto 
 ```
 
 ```bash
-composer require matheus-henrique-santos/doc-forge-laravel
+composer require matheus-henrique-santos/doc-forge-laravel:@dev   # @dev: pacote local, sem versão publicada
 php artisan vendor:publish --tag=doc-forge-config   # opcional
 ```
 
@@ -47,11 +47,16 @@ public function pdf(Orcamento $orcamento, DocForgeClient $docForge)
 }
 ```
 
-Outros métodos: `uploadFile`, `getFile`, `renderAsync` + `getJob`, `putTemplate` / `getTemplate` / `previewTemplate`, `merge`, `split`, `stamp`, `compress`, `imagesToPdf`, `createWebhook`, `listWebhooks`, `deleteWebhook`, `listDeliveries`. Respostas 503 (fila do renderizador cheia) e quedas de conexão são repetidas `DOC_FORGE_RETRIES` vezes.
+Outros métodos: `uploadFile`, `getFile`, `renderAsync` + `getJob`, `putTemplate` / `getTemplate` / `previewTemplate`, `merge`, `split`, `stamp`, `compress`, `imagesToPdf`, `createWebhook`, `listWebhooks`, `deleteWebhook`, `listDeliveries`. Respostas 503 (fila do renderizador cheia, nada foi processado) são repetidas `DOC_FORGE_RETRIES` vezes; queda de conexão só é repetida em leituras (GET), para um POST que chegou ao servidor não gerar PDF em dobro. O timeout padrão é 90 s (a compressão pode levar até 60 s).
 
 ## Webhook
 
+Registre a rota em `routes/api.php` (sem sessão nem CSRF; em `routes/web.php` cada entrega levaria 419):
+
 ```php
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+
 Route::post('/webhooks/doc-forge', function (Request $request) {
     $evento = $request->attributes->get('docforge_event'); // já conferido
     if ($evento['event'] === 'render.completed') {
@@ -59,7 +64,7 @@ Route::post('/webhooks/doc-forge', function (Request $request) {
     }
 
     return response()->noContent();
-})->middleware('docforge.webhook')->withoutMiddleware(VerifyCsrfToken::class);
+})->middleware('docforge.webhook');
 ```
 
 O middleware confere o corpo cru com HMAC-SHA256 e recusa com 401 assinatura ausente, errada ou com mais de 5 minutos (`DOC_FORGE_WEBHOOK_TOLERANCE`). Fora de rota, use `WebhookSignature::verify($corpo, $cabecalho, $segredo)`.

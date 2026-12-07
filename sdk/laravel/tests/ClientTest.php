@@ -4,6 +4,7 @@ namespace DocForge\Laravel\Tests;
 
 use DocForge\Laravel\DocForgeClient;
 use DocForge\Laravel\DocForgeException;
+use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 
@@ -69,6 +70,30 @@ class ClientTest extends TestCase
             $this->assertTrue($e->isRetryable());
         }
         Http::assertSentCount(2); // 1 + retries(1)
+    }
+
+    public function test_queda_de_conexao_nao_repete_post_mas_repete_get(): void
+    {
+        $chamadas = 0;
+        Http::fake(function () use (&$chamadas) {
+            $chamadas++;
+            throw new ConnectionException('timeout');
+        });
+
+        try {
+            $this->cliente()->render(['html' => '<h1>Oi</h1>']);
+            $this->fail('deveria lançar');
+        } catch (ConnectionException) {
+        }
+        $this->assertSame(1, $chamadas, 'POST não pode ser reenviado (geraria PDF em dobro)');
+
+        $chamadas = 0;
+        try {
+            $this->cliente()->getFile('f1');
+            $this->fail('deveria lançar');
+        } catch (ConnectionException) {
+        }
+        $this->assertSame(2, $chamadas, 'GET é repetido (1 + retries)');
     }
 
     public function test_upload_em_multipart(): void

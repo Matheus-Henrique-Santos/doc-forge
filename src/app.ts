@@ -151,7 +151,12 @@ async function registerOpenApi(app: FastifyInstance): Promise<void> {
         const sucesso = SUCESSO[`${metodo} ${url}`] ?? { 200: 'OK' };
         const respostas: Record<string, unknown> = {};
         for (const [status, descricao] of Object.entries(sucesso)) {
-          respostas[status] = status === '204' ? { description: descricao, type: 'null' } : { description: descricao, type: 'object' };
+          respostas[status] =
+            status === '204'
+              ? { description: descricao, type: 'null' }
+              : url.endsWith('/preview')
+                ? { description: descricao, content: { 'text/html': { schema: { type: 'string' } } } }
+                : { description: descricao, type: 'object' };
         }
         for (const [status, descricao] of Object.entries(ERROS)) respostas[status] = { description: descricao, content: { 'application/problem+json': { schema: PROBLEMA } } };
         schema['response'] = respostas;

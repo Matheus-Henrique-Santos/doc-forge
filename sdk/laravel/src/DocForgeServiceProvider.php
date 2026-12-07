@@ -15,7 +15,7 @@ class DocForgeServiceProvider extends ServiceProvider
         $this->app->singleton(DocForgeClient::class, fn ($app) => new DocForgeClient(
             (string) $app['config']->get('doc-forge.url'),
             (string) $app['config']->get('doc-forge.key'),
-            (int) $app['config']->get('doc-forge.timeout', 30),
+            (int) $app['config']->get('doc-forge.timeout', 90),
             (int) $app['config']->get('doc-forge.retries', 2),
         ));
     }

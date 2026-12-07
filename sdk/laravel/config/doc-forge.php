@@ -13,9 +13,9 @@ return [
     // Janela aceita para o timestamp da assinatura, em segundos.
     'webhook_tolerance' => (int) env('DOC_FORGE_WEBHOOK_TOLERANCE', 300),
 
-    // Tempo máximo de cada requisição, em segundos.
-    'timeout' => (int) env('DOC_FORGE_TIMEOUT', 30),
+    // Tempo máximo de cada requisição, em segundos (a compressão pode levar até 60 s).
+    'timeout' => (int) env('DOC_FORGE_TIMEOUT', 90),
 
-    // Novas tentativas quando o serviço responde 503 (fila do renderizador cheia) ou a conexão cai.
+    // Novas tentativas quando o serviço responde 503 (fila do renderizador cheia) ou, em leituras, a conexão cai.
     'retries' => (int) env('DOC_FORGE_RETRIES', 2),
 ];

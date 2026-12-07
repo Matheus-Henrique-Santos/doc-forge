@@ -2,7 +2,20 @@
 
 Cliente TypeScript do [doc-forge](../../README.md), sem dependências: usa `fetch`, `FormData` e Web Crypto do runtime (Node 20+, Bun, Deno, edge).
 
+## Instalação
+
+Ainda não está no npm: gere o `dist` e instale a partir do diretório.
+
+```bash
+git clone https://github.com/Matheus-Henrique-Santos/doc-forge.git
+cd doc-forge/sdk/typescript && npm ci && npm run build
+cd ../../../seu-projeto && npm install ../doc-forge/sdk/typescript
+```
+
+## Uso
+
 ```ts
+import { readFile } from 'node:fs/promises';
 import { DocForge, DocForgeError } from '@doc-forge/client';
 
 const df = new DocForge({ apiKey: process.env.DOC_FORGE_KEY!, baseUrl: 'http://localhost:8100' });
@@ -25,7 +38,7 @@ const job = await df.renderAsync({ html: '<h1>Relatório</h1>' });
 const pronto = await df.waitForJob(job.id);
 
 // PDFs
-const a = await df.uploadFile(await fs.readFile('a.pdf'), 'a.pdf');
+const a = await df.uploadFile(await readFile('a.pdf'), 'a.pdf');
 const juntos = await df.merge([a.id, pronto.file.id], 'pacote');
 await df.stamp(juntos.id, 'CÓPIA', 'diagonal');
 ```

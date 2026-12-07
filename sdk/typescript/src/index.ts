@@ -93,7 +93,7 @@ export interface DocForgeOptions {
   apiKey: string;
   /** Padrão: http://localhost:8100 */
   baseUrl?: string;
-  /** Tempo máximo de cada requisição (padrão 30 s). */
+  /** Tempo máximo de cada requisição (padrão 90 s; a compressão pode levar até 60 s). */
   timeoutMs?: number;
   /** Para testes ou runtimes sem fetch global. */
   fetch?: typeof fetch;
@@ -128,7 +128,7 @@ export class DocForge {
     if (!options.apiKey) throw new Error('Informe a apiKey do doc-forge.');
     this.baseUrl = (options.baseUrl ?? 'http://localhost:8100').replace(/\/+$/, '');
     this.fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
-    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.timeoutMs = options.timeoutMs ?? 90_000;
   }
 
   me(): Promise<{ id: string; name: string; scopes: string[] }> {

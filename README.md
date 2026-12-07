@@ -79,6 +79,29 @@ curl -s http://localhost:8100/v1/renders \
   -d '{"html": "<h1>Orçamento 42</h1><p>Total: R$ 1.234,56</p>", "filename": "orcamento-42", "options": {"format": "A4", "landscape": false, "margin": {"top": "15mm", "bottom": "15mm"}}}'
 ```
 
+**No PowerShell (Windows PowerShell 5.1 ou PowerShell 7)** — lá `curl` é outro comando; use `Invoke-RestMethod` com o corpo montado como objeto e enviado em UTF-8 (por causa dos acentos):
+
+```powershell
+$H = @{ Authorization = 'Bearer df_dev_matheus_123' }
+$corpo = @{ html = '<h1>Orçamento 42</h1><p>Total: R$ 1.234,56</p>'; filename = 'orcamento-42'; options = @{ format = 'A4' } } | ConvertTo-Json -Depth 5
+$pdf = Invoke-RestMethod http://localhost:8100/v1/renders -Method Post -Headers $H `
+  -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($corpo))
+Invoke-WebRequest $pdf.downloadUrl -OutFile orcamento-42.pdf
+
+# Template + render
+$tpl = @{ html = '<h1>Recibo {{numero}}</h1><p>{{money total}}</p>' } | ConvertTo-Json
+Invoke-RestMethod http://localhost:8100/v1/templates/recibo -Method Put -Headers $H `
+  -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($tpl))
+$dados = @{ template = 'recibo'; data = @{ numero = 42; total = 99000 } } | ConvertTo-Json -Depth 5
+Invoke-RestMethod http://localhost:8100/v1/renders -Method Post -Headers $H `
+  -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($dados))
+
+# Upload (multipart): curl.exe vem com o Windows 10/11
+curl.exe -s http://localhost:8100/v1/files -H "Authorization: Bearer df_dev_matheus_123" -F "file=@orcamento.pdf"
+```
+
+Erros chegam como exceção; o JSON do problema fica em `$_.ErrorDetails.Message`.
+
 `options`: `format` (`A4`, `Letter`, `Legal`), `landscape`, `printBackground` (padrão `true`), `scale` (0.1–2) e `margin` (`top`/`right`/`bottom`/`left` em `px`, `mm`, `cm` ou `in`; padrão `10mm`). `@page { size: … }` no CSS tem precedência. A resposta é a mesma de `GET /v1/files/{id}`, com `pages`.
 
 ### Templates
@@ -99,9 +122,9 @@ As operações de PDF trabalham sobre arquivos já guardados (upload, render ou 
 
 Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. Códigos: `not_an_image` e `invalid_image` (422).
 
-Render assíncrono: erros de dados (template inexistente, variável faltando, HTML grande demais) voltam na hora, como no síncrono; o PDF é gerado por um worker no próprio processo, com a fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`, sem Redis). Erro de render (`too_many_pages`, `render_timeout`) termina o trabalho como `failed`; falha inesperada tenta até 3 vezes, e um trabalho preso por um processo que caiu volta para a fila quando a lease vence. Consulte `GET /v1/jobs/{id}` ou receba um webhook.
+Render assíncrono: erros de dados (template inexistente, variável faltando, HTML grande demais) voltam na hora, como no síncrono; o PDF é gerado por um worker no próprio processo, com a fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`, sem Redis). Erro de render (`too_many_pages`, `render_timeout`) termina o trabalho como `failed`; falha inesperada (inclusive `renderer_busy`) tenta até 3 vezes, esperando 10 s e depois 40 s entre as tentativas, e um trabalho preso por um processo que caiu volta para a fila quando a lease vence. Consulte `GET /v1/jobs/{id}` ou receba um webhook.
 
-Webhooks: quando um trabalho termina, a entrega é gravada na mesma instrução SQL que conclui o trabalho (nunca se perde um aviso) e enviada pelo worker como `POST` JSON `{"id", "event", "createdAt", "data": {"job": {"id", "status", "fileId", "error"}}}`. Respostas 2xx contam como entregue; qualquer outra coisa tenta de novo com espera dobrando (30 s, 1 min, 2 min…) até 8 tentativas. Confira a origem pelo cabeçalho `DocForge-Signature: t=<unix>,v1=<hex>`, onde `v1 = HMAC-SHA256(secret, "<t>.<corpo cru>")`, e recuse `t` com mais de 5 minutos de diferença. Em produção a URL precisa ser `https`. Exemplo em PHP:
+Webhooks: quando um trabalho termina, a entrega é gravada na mesma instrução SQL que conclui o trabalho (nunca se perde um aviso) e enviada pelo worker como `POST` JSON `{"id", "event", "createdAt", "data": {"job": {"id", "status", "fileId", "error"}}}`. Respostas 2xx contam como entregue; qualquer outra coisa tenta de novo com espera dobrando (30 s, 1 min, 2 min…) até 8 tentativas. Confira a origem pelo cabeçalho `DocForge-Signature: t=<unix>,v1=<hex>`, onde `v1 = HMAC-SHA256(secret, "<t>.<corpo cru>")`, e recuse `t` com mais de 5 minutos de diferença. Em produção a URL precisa ser `https` e apontar para um endereço público: loopback, redes privadas, link-local/metadados de nuvem e afins são recusados no cadastro (`422 webhook_url_not_allowed`) e de novo na hora de conectar (protege contra DNS rebinding); `WEBHOOKS_ALLOW_PRIVATE=true` libera, e fora de produção já vem liberado para testar com um servidor local — lembrando que, de dentro do container, o seu PC é `host.docker.internal`, não `localhost`. Webhook desativado não recebe nem as entregas pendentes. Exemplo em PHP:
 
 ```php
 [$t, $v1] = sscanf($request->header('DocForge-Signature'), 't=%d,v1=%s');

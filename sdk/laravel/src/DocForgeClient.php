@@ -17,7 +17,7 @@ class DocForgeClient
     public function __construct(
         private readonly string $baseUrl,
         private readonly string $apiKey,
-        private readonly int $timeout = 30,
+        private readonly int $timeout = 90,
         private readonly int $retries = 2,
     ) {
     }
@@ -154,7 +154,7 @@ class DocForgeClient
         return $this->json('get', '/v1/webhooks/'.rawurlencode($webhookId).'/deliveries')['deliveries'];
     }
 
-    private function http(): PendingRequest
+    private function http(string $method = 'post'): PendingRequest
     {
         if ($this->apiKey === '') {
             throw new DocForgeException(0, 'missing_api_key', 'Configure DOC_FORGE_KEY.');
@@ -164,18 +164,20 @@ class DocForgeClient
             ->withToken($this->apiKey)
             ->acceptJson()
             ->timeout($this->timeout)
-            // 503 = fila do renderizador cheia (nada foi processado); conexão caída também vale repetir.
+            // 503 = fila do renderizador cheia (nada foi processado). Conexão caída só se repete em GET:
+            // um POST pode ter chegado ao servidor e gerado o PDF antes do timeout.
             ->retry(
                 $this->retries + 1,
                 fn (int $tentativa) => 200 * $tentativa,
-                fn ($e) => $e instanceof ConnectionException || ($e instanceof RequestException && $e->response->status() === 503),
+                fn ($e) => ($e instanceof ConnectionException && $method === 'get')
+                    || ($e instanceof RequestException && $e->response->status() === 503),
                 throw: false,
             );
     }
 
     private function json(string $method, string $path, array $body = []): array
     {
-        $pendente = $this->http();
+        $pendente = $this->http($method);
 
         return $this->handle(fn () => $method === 'get' ? $pendente->get($path) : $pendente->asJson()->{$method}($path, $body));
     }

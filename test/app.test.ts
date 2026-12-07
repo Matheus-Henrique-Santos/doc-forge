@@ -87,6 +87,8 @@ describe('app sem dependências reais', () => {
     expect(spec.paths).not.toHaveProperty('/openapi.json');
     expect(Object.keys(spec.paths['/v1/renders'].post.responses)).toEqual(expect.arrayContaining(['201', '202', '401', '422']));
     expect(spec.paths['/v1/webhooks/{id}'].delete.responses).toHaveProperty('204');
+    const previa = spec.paths['/v1/templates/{name}/preview'].post.responses['200'].content;
+    expect(previa).toEqual({ 'text/html': { schema: { type: 'string' } } });
     expect(spec.paths['/v1/pdf/merge'].post.responses['404'].content).toHaveProperty(['application/problem+json']);
 
     const docs = await app.inject({ method: 'GET', url: '/docs/' });
