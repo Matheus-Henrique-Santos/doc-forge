@@ -12,8 +12,10 @@ ENV NODE_ENV=production \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
-# Chromium headless (só o shell, sem a UI) na versão do Playwright do lockfile, com as libs e fontes do sistema.
+# Chromium headless (só o shell, sem a UI) na versão do Playwright do lockfile, com as libs e fontes do sistema;
+# Ghostscript para POST /v1/pdf/compress.
 RUN npx playwright install --with-deps --only-shell chromium \
+    && apt-get install -y --no-install-recommends ghostscript \
     && rm -rf /var/lib/apt/lists/* /root/.npm
 COPY --from=build /app/dist ./dist
 COPY package.json ./

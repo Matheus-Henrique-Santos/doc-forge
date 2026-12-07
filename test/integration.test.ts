@@ -427,3 +427,23 @@ describe('imagens → PDF', () => {
     expect((await post(DEV_KEY, { files: [img], margin: 500 })).statusCode).toBe(400);
   });
 });
+
+describe('comprimir PDF', () => {
+  it.skipIf(process.env['REQUIRE_GHOSTSCRIPT'] !== '1')('gera arquivo novo menor e informa os tamanhos; de outro cliente → 404', async () => {
+    const doc = await PDFDocument.create();
+    const foto = await doc.embedPng(pngRuidoso(1000, 1000));
+    doc.addPage([595, 842]).drawImage(foto, { x: 0, y: 0, width: 595, height: 595 });
+    const original = Buffer.from(await doc.save());
+    const id = (await upload(DEV_KEY, original, 'digitalizado.pdf')).json().id;
+
+    const r = await app.inject({ method: 'POST', url: '/v1/pdf/compress', headers: auth(DEV_KEY), payload: { file: id, quality: 'screen' } });
+    expect(r.statusCode).toBe(201);
+    const corpo = r.json();
+    expect(corpo).toMatchObject({ filename: 'digitalizado-comprimido.pdf', source: 'transform', pages: 1, compressed: true, bytesBefore: original.length });
+    expect(corpo.bytesAfter).toBe(corpo.sizeBytes);
+    expect(corpo.bytesAfter).toBeLessThan(original.length / 2);
+
+    const { key } = await createClient(db, 'Vizinho compressão', ['pdf:write']);
+    expect((await app.inject({ method: 'POST', url: '/v1/pdf/compress', headers: auth(key), payload: { file: id } })).statusCode).toBe(404);
+  });
+});

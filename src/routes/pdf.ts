@@ -6,6 +6,7 @@ import { authenticate, requireScope } from '../auth.js';
 import type { Deps } from '../app.js';
 import { presentFile, saveFile, type FileRow } from '../files.js';
 import { safeFilename } from '../filetype.js';
+import { createGhostscriptCompressor } from '../pdf/compress.js';
 import { imagesToPdf, type ImageInput } from '../pdf/images.js';
 import { loadPdf, mergePdfs, splitPdf, stampPdf } from '../pdf/tools.js';
 import { ProblemError } from '../problem.js';
@@ -15,6 +16,11 @@ const nomePdf = (nome: string | undefined, padrao: string) =>
 
 export function pdfRoutes(deps: Deps): FastifyPluginAsync {
   const { db, storage } = deps;
+  const compressor = createGhostscriptCompressor({
+    binary: deps.config.GHOSTSCRIPT_PATH,
+    timeoutMs: deps.config.COMPRESS_TIMEOUT_MS,
+    concurrency: deps.config.COMPRESS_CONCURRENCY,
+  });
 
   /** Carrega um PDF do próprio cliente; de outro cliente ou inexistente → 404. */
   async function linhaDoCliente(clientId: string, id: string): Promise<FileRow> {
@@ -24,12 +30,13 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
     return linha;
   }
 
-  async function carregar(clientId: string, id: string): Promise<{ linha: FileRow; doc: PDFDocument }> {
+  async function carregar(clientId: string, id: string): Promise<{ linha: FileRow; doc: PDFDocument; bytes: Buffer }> {
     const linha = await linhaDoCliente(clientId, id);
     if (linha.content_type !== 'application/pdf') {
       throw new ProblemError(422, 'not_a_pdf', `O arquivo ${id} é ${linha.content_type}, não PDF.`, { fileId: id });
     }
-    return { linha, doc: await loadPdf(await storage.get(linha.storage_key), `O arquivo ${id}`) };
+    const bytes = await storage.get(linha.storage_key);
+    return { linha, doc: await loadPdf(bytes, `O arquivo ${id}`), bytes };
   }
 
   return async (instancia) => {
@@ -98,6 +105,40 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
           pages,
         });
         return reply.code(201).header('location', `/v1/files/${salvo.id}`).send(await presentFile(deps, salvo));
+      },
+    );
+
+    app.post(
+      '/v1/pdf/compress',
+      {
+        ...escopo,
+        schema: {
+          body: z
+            .object({
+              file: z.uuid(),
+              quality: z.enum(['screen', 'ebook', 'printer']).default('ebook'),
+              filename: z.string().max(200).optional(),
+            })
+            .strict(),
+        },
+      },
+      async (request, reply) => {
+        const { linha, doc, bytes } = await carregar(request.client.id, request.body.file);
+        const resultado = await compressor.compress(bytes, request.body.quality);
+        const padrao = linha.filename.replace(/\.pdf$/i, '') + '-comprimido.pdf';
+        const salvo = await saveFile(deps, request.client.id, resultado.pdf, 'application/pdf', nomePdf(request.body.filename, padrao), {
+          source: 'transform',
+          pages: doc.getPageCount(),
+        });
+        return reply
+          .code(201)
+          .header('location', `/v1/files/${salvo.id}`)
+          .send({
+            ...(await presentFile(deps, salvo)),
+            compressed: resultado.compressed,
+            bytesBefore: resultado.bytesBefore,
+            bytesAfter: resultado.bytesAfter,
+          });
       },
     );
 

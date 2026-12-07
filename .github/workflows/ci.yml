@@ -29,8 +29,12 @@ jobs:
         run: npm run typecheck
       - name: Build
         run: npm run build
+      - name: Ghostscript (compressão de PDF)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ghostscript
       - name: Testes (unitários + integração com Testcontainers/PostgreSQL 17 e RustFS)
         run: npm test
+        env:
+          REQUIRE_GHOSTSCRIPT: '1'
       - name: Auditoria de dependências de produção
         run: npm audit --omit=dev --audit-level=high
 
@@ -133,6 +137,16 @@ jobs:
           jq -e '.pages == 2 and .contentType == "application/pdf"' i.json
           curl -fsS "$(jq -r .downloadUrl i.json)" -o imagens.pdf
           test "$(head -c 5 imagens.pdf)" = "%PDF-"
+      - name: Comprime um PDF com imagem (Ghostscript da imagem Docker)
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer df_dev_matheus_123'
+          J='content-type: application/json'
+          jq -n --arg f "$(jq -r .id i.json)" '{file: $f, quality: "screen"}' > compress.json
+          curl -fsS localhost:8100/v1/pdf/compress -H "$H" -H "$J" -d @compress.json | tee c.json
+          jq -e '.pages == 2 and (.compressed | type) == "boolean" and .bytesAfter <= .bytesBefore' c.json
+          curl -fsS "$(jq -r .downloadUrl c.json)" -o comprimido.pdf
+          test "$(head -c 5 comprimido.pdf)" = "%PDF-"
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

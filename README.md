@@ -2,7 +2,7 @@
 
 API de documentos para plugar em vários sistemas: guarda arquivos com segurança e, nas próximas fases, gera PDF a partir de HTML/templates, junta, divide, comprime e carimba PDFs. Cada sistema (oficina, clínica, gestão de compras…) usa a própria chave de API e só enxerga os próprios arquivos.
 
-> Status: **fases A a D1 e E** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium, templates versionados, juntar/dividir/carimbar e imagens → PDF). Roadmap abaixo.
+> Status: **fases A a E** (autenticação por chave, armazenamento com URL assinada, HTML → PDF com Chromium, templates versionados, juntar/dividir/carimbar/comprimir e imagens → PDF). Roadmap abaixo.
 
 ## Por que existe
 
@@ -38,6 +38,7 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | POST | `/v1/pdf/merge` | `pdf:write` | Junta de 2 a 20 PDFs na ordem enviada (`{"files": [id, id], "filename"?}`) |
 | POST | `/v1/pdf/split` | `pdf:write` | Um PDF por faixa (`{"file": id, "ranges": ["1-3", "5"]}`) |
 | POST | `/v1/pdf/stamp` | `pdf:write` | Carimba texto em todas as páginas (`position`: `header`, `footer`, `diagonal`) |
+| POST | `/v1/pdf/compress` | `pdf:write` | Comprime com Ghostscript (`quality`: `screen` ≈72 dpi, `ebook` ≈150 dpi (padrão), `printer` ≈300 dpi) |
 | POST | `/v1/images/to-pdf` | `pdf:write` | 1 a 50 imagens PNG/JPEG → um PDF, uma página por imagem (`pageSize`: `fit`, `A4`, `Letter`; `margin` 0–72 pt) |
 
 Arquivo de outro cliente responde `404` (não revela que existe). Códigos de erro: `unauthorized` (401), `forbidden` (403), `file_not_found` (404), `file_too_large` (413), `unsupported_file_type` e `unsupported_media_type` (415), `missing_file`, `empty_file` e `invalid_request` (400); no render, `html_too_large` (413), `too_many_pages` e `render_timeout` (422) e `renderer_busy` (503, tente de novo).
@@ -91,6 +92,8 @@ curl -s http://localhost:8100/v1/renders \
 As operações de PDF trabalham sobre arquivos já guardados (upload, render ou outra operação) e geram arquivos novos (`source: "transform"`); o original nunca muda. Limite de 500 páginas no resultado. Códigos: `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` (carimbo com emoji) e `too_many_pages` (422).
 
 Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. Códigos: `not_an_image` e `invalid_image` (422).
+
+Comprimir devolve `compressed`, `bytesBefore` e `bytesAfter`; se o Ghostscript não conseguir diminuir, o arquivo novo é cópia do original (`compressed: false`). Roda com `-dSAFER` (o PDF não lê nem grava arquivos do servidor), sem shell, com tempo máximo (`COMPRESS_TIMEOUT_MS`, 60 s) e no máximo `COMPRESS_CONCURRENCY` (2) ao mesmo tempo. Códigos: `compress_failed` e `compress_timeout` (422), `compressor_busy` e `compressor_unavailable` (503).
 
 Helpers: `{{money centavos}}` → `R$ 1.234,56` (inteiro em centavos), `{{date iso}}` → `06/12/2026` e `{{date iso "datetime"}}` → `06/12/2026, 12:00` (fuso America/Sao_Paulo), `{{upper texto}}`. Partials e acesso a protótipos ficam desligados. Códigos: `invalid_template`, `missing_variable`, `invalid_helper_argument` (422), `template_not_found` (404), `template_too_large` (413, limite 512 KB).
 
@@ -147,7 +150,7 @@ npm test
 - [x] **B** — HTML → PDF com Chromium headless (sem rede externa, timeout, limite de páginas)
 - [x] **C** — templates versionados (Handlebars + CSS) e prévia
 - [x] **D1** — juntar, dividir e carimbar PDFs
-- [ ] **D2** — comprimir PDFs (Ghostscript)
+- [x] **D2** — comprimir PDFs (Ghostscript)
 - [x] **E** — imagens → PDF
 - [ ] **F** — fila, webhooks assinados (HMAC) e retenção
 - [ ] **G** — OpenAPI, SDKs (Laravel e TypeScript)

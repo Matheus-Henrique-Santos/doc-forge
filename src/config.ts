@@ -25,6 +25,9 @@ const esquema = z.object({
   RENDER_CONCURRENCY: z.coerce.number().int().min(1).max(16).default(2),
   RENDER_MAX_QUEUE: z.coerce.number().int().min(0).max(200).default(10),
   CHROMIUM_PATH: z.string().min(1).optional(),
+  GHOSTSCRIPT_PATH: z.string().min(1).default('gs'),
+  COMPRESS_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300_000).default(60_000),
+  COMPRESS_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(2),
 });
 
 export type Config = z.infer<typeof esquema>;
