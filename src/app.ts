@@ -1,6 +1,8 @@
 import multipart from '@fastify/multipart';
+import swagger from '@fastify/swagger';
+import swaggerUi from '@fastify/swagger-ui';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
-import { serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
+import { jsonSchemaTransform, serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Config } from './config.js';
 import type { Db } from './db.js';
 import { ProblemError, sendProblem } from './problem.js';
@@ -70,6 +72,7 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
     return sendProblem(reply, new ProblemError(500, 'internal_error', 'Erro interno. Tente de novo mais tarde.'));
   });
 
+  await registerOpenApi(app);
   await app.register(healthRoutes(deps));
   await app.register(meRoutes(deps));
   await app.register(filesRoutes(deps));
@@ -78,4 +81,89 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
   await app.register(pdfRoutes(deps));
   await app.register(webhooksRoutes(deps));
   return app;
+}
+
+const TAGS: Array<[prefixo: string, tag: string]> = [
+  ['/v1/files', 'Arquivos'],
+  ['/v1/renders', 'Render'],
+  ['/v1/jobs', 'Render'],
+  ['/v1/templates', 'Templates'],
+  ['/v1/pdf', 'PDF'],
+  ['/v1/images', 'PDF'],
+  ['/v1/webhooks', 'Webhooks'],
+  ['/v1/me', 'Conta'],
+];
+
+const SUCESSO: Record<string, Record<string, string>> = {
+  'POST /v1/files': { 201: 'Arquivo guardado' },
+  'POST /v1/renders': { 201: 'PDF gerado e guardado', 202: 'Na fila (com "async": true); acompanhe em /v1/jobs/{id}' },
+  'PUT /v1/templates/:name': { 200: 'Conteúdo igual: mesma versão', 201: 'Nova versão criada' },
+  'POST /v1/templates/:name/preview': { 200: 'HTML aplicado aos dados (text/html)' },
+  'POST /v1/pdf/merge': { 201: 'PDF novo' },
+  'POST /v1/pdf/split': { 201: 'Um PDF por faixa' },
+  'POST /v1/pdf/stamp': { 201: 'PDF novo' },
+  'POST /v1/pdf/compress': { 201: 'PDF novo (compressed, bytesBefore, bytesAfter)' },
+  'POST /v1/images/to-pdf': { 201: 'PDF novo' },
+  'POST /v1/webhooks': { 201: 'Webhook criado (secret só nesta resposta)' },
+  'DELETE /v1/webhooks/:id': { 204: 'Desativado' },
+};
+const ERROS: Record<string, string> = {
+  400: 'Requisição inválida (`invalid_request`, com `errors`)',
+  401: 'Sem chave ou chave inválida',
+  403: 'A chave não tem o escopo exigido',
+  404: 'Não existe ou é de outro cliente',
+  422: 'Regra violada (ver `code`)',
+};
+const PROBLEMA = {
+  type: 'object',
+  properties: { type: { type: 'string' }, title: { type: 'string' }, status: { type: 'integer' }, code: { type: 'string' }, detail: { type: 'string' } },
+  required: ['status', 'code', 'detail'],
+};
+
+/** OpenAPI 3.1 gerado dos schemas zod das rotas: GET /openapi.json e Swagger UI em /docs. */
+async function registerOpenApi(app: FastifyInstance): Promise<void> {
+  await app.register(swagger, {
+    openapi: {
+      openapi: '3.1.0',
+      info: {
+        title: 'doc-forge',
+        version: '0.1.0',
+        description: 'API de documentos: HTML/template → PDF, juntar, dividir, carimbar, comprimir, imagens → PDF, fila e webhooks.',
+      },
+      components: {
+        securitySchemes: {
+          chave: { type: 'http', scheme: 'bearer', description: 'Chave de API `df_…` (em desenvolvimento: `df_dev_matheus_123`).' },
+        },
+      },
+      security: [{ chave: [] }],
+      tags: [...new Set(TAGS.map(([, tag]) => tag))].map((name) => ({ name })),
+    },
+    transform: (entrada) => {
+      const gerado = jsonSchemaTransform(entrada) as { schema?: Record<string, unknown>; url: string };
+      const url = gerado.url;
+      const schema: Record<string, unknown> = { ...(gerado.schema ?? {}) };
+      const tag = TAGS.find(([prefixo]) => url.startsWith(prefixo))?.[1];
+      if (tag) schema['tags'] = [tag];
+      if (url === '/health') {
+        schema['security'] = [];
+      } else if (url.startsWith('/v1/') && !schema['response']) {
+        const metodo = String(entrada.route.method);
+        const sucesso = SUCESSO[`${metodo} ${url}`] ?? { 200: 'OK' };
+        const respostas: Record<string, unknown> = {};
+        for (const [status, descricao] of Object.entries(sucesso)) {
+          respostas[status] = status === '204' ? { description: descricao, type: 'null' } : { description: descricao, type: 'object' };
+        }
+        for (const [status, descricao] of Object.entries(ERROS)) respostas[status] = { description: descricao, content: { 'application/problem+json': { schema: PROBLEMA } } };
+        schema['response'] = respostas;
+      }
+      if (url === '/v1/files' && entrada.route.method === 'POST') {
+        // A rota lê o multipart sem schema do Fastify; aqui só documentamos o formato.
+        schema['consumes'] = ['multipart/form-data'];
+        schema['body'] = { type: 'object', required: ['file'], properties: { file: { type: 'string', format: 'binary' } } };
+      }
+      return { schema, url };
+    },
+  });
+  await app.register(swaggerUi, { routePrefix: '/docs' });
+  app.get('/openapi.json', { schema: { hide: true } }, async () => app.swagger());
 }

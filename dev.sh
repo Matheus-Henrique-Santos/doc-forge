@@ -59,6 +59,7 @@ case "$acao" in
     echo
     echo "doc-forge no ar:"
     echo "  Saúde:     http://localhost:${APP_PORT}/health"
+    echo "  API docs:  http://localhost:${APP_PORT}/docs  (Swagger UI; Authorize com a chave dev)"
     echo "  Arquivos:  http://localhost:${S3_CONSOLE_PORT}  (console do RustFS; usuário/senha: S3_ACCESS_KEY/S3_SECRET_KEY do .env)"
     echo "  Chave dev: df_dev_matheus_123  (cliente \"Matheus\", todos os escopos; só em desenvolvimento)"
     echo "  Exemplo:   curl -s http://localhost:${APP_PORT}/v1/files -H 'Authorization: Bearer df_dev_matheus_123' -F file=@documento.pdf"

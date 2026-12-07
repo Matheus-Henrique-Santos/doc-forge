@@ -84,6 +84,7 @@ function Start-Stack {
     Write-Host ''
     Write-Host 'doc-forge no ar:' -ForegroundColor Green
     Write-Host "  Saúde:     http://localhost:$($valores.APP_PORT)/health"
+    Write-Host "  API docs:  http://localhost:$($valores.APP_PORT)/docs  (Swagger UI; Authorize com a chave dev)"
     Write-Host "  Arquivos:  http://localhost:$($valores.S3_CONSOLE_PORT)  (console do RustFS; usuário/senha: S3_ACCESS_KEY/S3_SECRET_KEY do .env)"
     Write-Host '  Chave dev: df_dev_matheus_123  (cliente "Matheus", todos os escopos; só em desenvolvimento)'
     Write-Host "  Exemplo:   curl.exe -s http://localhost:$($valores.APP_PORT)/v1/files -H 'Authorization: Bearer df_dev_matheus_123' -F file=@documento.pdf"

@@ -26,7 +26,7 @@ function montar(opcoes: { bancoNoAr: boolean; armazenamentoNoAr: boolean }) {
     render: async () => ({ pdf: Buffer.from('%PDF-1.4'), pages: 1 }),
     close: async () => undefined,
   };
-  return buildApp({ config, db, storage, renderer });
+  return buildApp({ config, db, storage, renderer }, { logger: process.env['DBG'] === '1' });
 }
 
 describe('app sem dependências reais', () => {
@@ -58,4 +58,40 @@ describe('app sem dependências reais', () => {
     expect(e.json()).toMatchObject({ code: 'internal_error' });
     expect(e.body).not.toContain('ECONNREFUSED');
   });
+
+  it('OpenAPI 3.1 lista as rotas com a chave Bearer; Swagger UI em /docs', async () => {
+    const app = await montar({ bancoNoAr: true, armazenamentoNoAr: true });
+    const r = await app.inject({ method: 'GET', url: '/openapi.json' });
+    expect(r.statusCode).toBe(200);
+    const spec = r.json();
+    expect(spec.openapi).toBe('3.1.0');
+    expect(spec.components.securitySchemes.chave).toMatchObject({ type: 'http', scheme: 'bearer' });
+    for (const rota of [
+      '/v1/files',
+      '/v1/files/{id}',
+      '/v1/renders',
+      '/v1/jobs/{id}',
+      '/v1/templates/{name}',
+      '/v1/pdf/merge',
+      '/v1/pdf/compress',
+      '/v1/images/to-pdf',
+      '/v1/webhooks',
+      '/v1/webhooks/{id}/deliveries',
+    ]) {
+      expect(spec.paths, rota).toHaveProperty([rota]);
+    }
+    expect(spec.paths['/health'].get.security).toEqual([]);
+    expect(spec.paths['/v1/pdf/compress'].post.tags).toEqual(['PDF']);
+    expect(spec.paths['/v1/renders'].post.requestBody.content['application/json'].schema.properties).toHaveProperty('async');
+    expect(spec.paths['/v1/files'].post.requestBody.content).toHaveProperty('multipart/form-data');
+    expect(spec.paths).not.toHaveProperty('/openapi.json');
+    expect(Object.keys(spec.paths['/v1/renders'].post.responses)).toEqual(expect.arrayContaining(['201', '202', '401', '422']));
+    expect(spec.paths['/v1/webhooks/{id}'].delete.responses).toHaveProperty('204');
+    expect(spec.paths['/v1/pdf/merge'].post.responses['404'].content).toHaveProperty(['application/problem+json']);
+
+    const docs = await app.inject({ method: 'GET', url: '/docs/' });
+    expect(docs.statusCode).toBe(200);
+    expect(docs.headers['content-type']).toContain('text/html');
+  });
 });
+

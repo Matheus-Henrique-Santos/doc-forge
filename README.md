@@ -28,6 +28,7 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | Método | Rota | Escopo | Descrição |
 | --- | --- | --- | --- |
 | GET | `/health` | — | Banco e armazenamento (`503` se algum cair) |
+| GET | `/openapi.json` e `/docs` | — | Contrato OpenAPI 3.1 gerado dos schemas e Swagger UI para testar com a chave |
 | GET | `/v1/me` | qualquer | Cliente dono da chave e escopos |
 | POST | `/v1/files` | `files:write` | Envia PDF, PNG ou JPEG (multipart, campo `file`, até 20 MB) |
 | GET | `/v1/files/{id}` | `files:read` | Metadados + `downloadUrl` assinada (15 min) |
@@ -171,7 +172,8 @@ npm test
 - [x] **E** — imagens → PDF
 - [x] **F1** — render assíncrono (fila no PostgreSQL) e retenção de arquivos
 - [x] **F2** — webhooks assinados (HMAC) com novas tentativas e histórico de entregas
-- [ ] **G** — OpenAPI, SDKs (Laravel e TypeScript)
+- [x] **G1** — OpenAPI 3.1 e Swagger UI
+- [ ] **G2** — SDKs (Laravel e TypeScript)
 - [ ] **H** — revisão de ponta a ponta
 
 ## Licença

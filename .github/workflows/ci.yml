@@ -147,6 +147,11 @@ jobs:
           jq -e '.pages == 2 and (.compressed | type) == "boolean" and .bytesAfter <= .bytesBefore' c.json
           curl -fsS "$(jq -r .downloadUrl c.json)" -o comprimido.pdf
           test "$(head -c 5 comprimido.pdf)" = "%PDF-"
+      - name: OpenAPI e Swagger UI
+        run: |
+          set -euo pipefail
+          curl -fsS localhost:8100/openapi.json | jq -e '.openapi == "3.1.0" and (.paths | has("/v1/renders"))'
+          curl -fsS localhost:8100/docs/ | grep -qi swagger
       - name: Render assíncrono pela fila
         run: |
           set -euo pipefail
