@@ -121,6 +121,13 @@ Criar a chave de um sistema (é exibida uma vez só):
 docker compose exec api node dist/cli.js create-client --name Torque --scopes files:read,files:write
 ```
 
+## SDKs
+
+- **TypeScript** — [`sdk/typescript`](sdk/typescript): sem dependências (fetch + Web Crypto), tipado, com `verifyWebhook`.
+- **Laravel** — [`sdk/laravel`](sdk/laravel): `DocForgeClient` injetável, novas tentativas em 503 e middleware `docforge.webhook`.
+
+Os dois transformam erros da API em exceções com o `code` estável (`missing_variable`, `too_many_pages`, …) e conferem a assinatura `DocForge-Signature` exatamente como o servidor a gera (testado no CI).
+
 ## Rodar localmente
 
 Pré-requisito: Docker Desktop (no Windows, com o backend WSL2) ou Docker Engine no Linux/WSL. Não precisa de Node instalado.
@@ -173,7 +180,7 @@ npm test
 - [x] **F1** — render assíncrono (fila no PostgreSQL) e retenção de arquivos
 - [x] **F2** — webhooks assinados (HMAC) com novas tentativas e histórico de entregas
 - [x] **G1** — OpenAPI 3.1 e Swagger UI
-- [ ] **G2** — SDKs (Laravel e TypeScript)
+- [x] **G2** — SDKs (Laravel e TypeScript)
 - [ ] **H** — revisão de ponta a ponta
 
 ## Licença

@@ -58,6 +58,33 @@ jobs:
       - name: Pacote contém só dist
         run: npm pack --dry-run 2>&1 | tee pack.txt && grep -q 'dist/index.js' pack.txt && ! grep -q 'src/' pack.txt
 
+  sdk-laravel:
+    name: SDK Laravel (PHP ${{ matrix.php }}, ${{ matrix.deps }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { php: '8.2', deps: 'Laravel 11', testbench: '^9.0' }
+          - { php: '8.4', deps: 'mais recente', testbench: '' }
+    defaults:
+      run:
+        working-directory: sdk/laravel
+    steps:
+      - uses: actions/checkout@v5
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+      - name: Dependências
+        run: |
+          if [ -n "${{ matrix.testbench }}" ]; then
+            composer require --dev --no-update "orchestra/testbench:${{ matrix.testbench }}"
+          fi
+          composer update --no-interaction --no-progress --prefer-dist
+          composer show laravel/framework | grep -E '^versions'
+      - run: vendor/bin/phpunit
+
   dev-scripts:
     name: Dev scripts
     runs-on: ubuntu-latest
