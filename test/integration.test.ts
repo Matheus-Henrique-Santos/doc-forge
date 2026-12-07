@@ -11,6 +11,7 @@ import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { createChromiumRenderer, type PdfRenderer } from '../src/render/renderer.js';
 import { createS3Storage } from '../src/storage.js';
+import { pngRuidoso } from './support/png.js';
 
 // RustFS: armazenamento S3-compatível (Apache-2.0); o mesmo do compose.
 const S3_IMAGE = 'rustfs/rustfs:1.0.7';
@@ -393,5 +394,36 @@ describe('juntar, dividir e carimbar', () => {
     expect(alheio.statusCode).toBe(404);
     const { key: semEscopo } = await createClient(db, 'SóLeitura', ['files:read']);
     expect((await post(semEscopo, '/v1/pdf/stamp', { file: pdf, text: 'x' })).statusCode).toBe(403);
+  });
+});
+
+describe('imagens → PDF', () => {
+  const post = (chave: string, payload: object) => app.inject({ method: 'POST', url: '/v1/images/to-pdf', headers: auth(chave), payload });
+
+  it('uma página por imagem, na ordem, guardado como transform', async () => {
+    const a = (await upload(DEV_KEY, pngRuidoso(400, 200), 'frente.png')).json().id;
+    const b = (await upload(DEV_KEY, pngRuidoso(80, 120), 'verso.png')).json().id;
+    const r = await post(DEV_KEY, { files: [a, b], filename: 'documento' });
+    expect(r.statusCode).toBe(201);
+    expect(r.json()).toMatchObject({ filename: 'documento.pdf', contentType: 'application/pdf', source: 'transform', pages: 2 });
+    const doc = await PDFDocument.load(Buffer.from(await (await fetch(r.json().downloadUrl)).arrayBuffer()));
+    expect(doc.getPages().map((p) => [p.getWidth(), p.getHeight()])).toEqual([
+      [300, 150],
+      [60, 90],
+    ]);
+  });
+
+  it('PDF no lugar de imagem → 422; imagem de outro cliente → 404; sem escopo → 403', async () => {
+    const pdf = (await upload(DEV_KEY, Buffer.from(await (await PDFDocument.create()).save()), 'a.pdf')).json().id;
+    const img = (await upload(DEV_KEY, pngRuidoso(10, 10), 'b.png')).json().id;
+    const r = await post(DEV_KEY, { files: [img, pdf] });
+    expect(r.statusCode).toBe(422);
+    expect(r.json()).toMatchObject({ code: 'not_an_image', fileId: pdf });
+
+    const { key } = await createClient(db, 'Vizinho imagens', ['pdf:write']);
+    expect((await post(key, { files: [img] })).statusCode).toBe(404);
+    const { key: semEscopo } = await createClient(db, 'Só arquivos', ['files:write']);
+    expect((await post(semEscopo, { files: [img] })).statusCode).toBe(403);
+    expect((await post(DEV_KEY, { files: [img], margin: 500 })).statusCode).toBe(400);
   });
 });

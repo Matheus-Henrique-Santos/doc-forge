@@ -6,6 +6,7 @@ import { authenticate, requireScope } from '../auth.js';
 import type { Deps } from '../app.js';
 import { presentFile, saveFile, type FileRow } from '../files.js';
 import { safeFilename } from '../filetype.js';
+import { imagesToPdf, type ImageInput } from '../pdf/images.js';
 import { loadPdf, mergePdfs, splitPdf, stampPdf } from '../pdf/tools.js';
 import { ProblemError } from '../problem.js';
 
@@ -16,10 +17,15 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
   const { db, storage } = deps;
 
   /** Carrega um PDF do próprio cliente; de outro cliente ou inexistente → 404. */
-  async function carregar(clientId: string, id: string): Promise<{ linha: FileRow; doc: PDFDocument }> {
+  async function linhaDoCliente(clientId: string, id: string): Promise<FileRow> {
     const { rows } = await db.query<FileRow>('SELECT * FROM files WHERE id = $1 AND client_id = $2', [id, clientId]);
     const linha = rows[0];
     if (!linha) throw new ProblemError(404, 'file_not_found', `Arquivo ${id} não encontrado.`, { fileId: id });
+    return linha;
+  }
+
+  async function carregar(clientId: string, id: string): Promise<{ linha: FileRow; doc: PDFDocument }> {
+    const linha = await linhaDoCliente(clientId, id);
     if (linha.content_type !== 'application/pdf') {
       throw new ProblemError(422, 'not_a_pdf', `O arquivo ${id} é ${linha.content_type}, não PDF.`, { fileId: id });
     }
@@ -88,6 +94,39 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
         const { pdf, pages } = await stampPdf(doc, request.body.text, request.body.position);
         const padrao = linha.filename.replace(/\.pdf$/i, '') + '-carimbado.pdf';
         const salvo = await saveFile(deps, request.client.id, pdf, 'application/pdf', nomePdf(request.body.filename, padrao), {
+          source: 'transform',
+          pages,
+        });
+        return reply.code(201).header('location', `/v1/files/${salvo.id}`).send(await presentFile(deps, salvo));
+      },
+    );
+
+    app.post(
+      '/v1/images/to-pdf',
+      {
+        ...escopo,
+        schema: {
+          body: z
+            .object({
+              files: z.array(z.uuid()).min(1).max(50),
+              pageSize: z.enum(['fit', 'A4', 'Letter']).default('fit'),
+              margin: z.number().min(0).max(72).default(0),
+              filename: z.string().max(200).optional(),
+            })
+            .strict(),
+        },
+      },
+      async (request, reply) => {
+        const imagens: ImageInput[] = [];
+        for (const id of request.body.files) {
+          const linha = await linhaDoCliente(request.client.id, id);
+          if (linha.content_type !== 'image/png' && linha.content_type !== 'image/jpeg') {
+            throw new ProblemError(422, 'not_an_image', `O arquivo ${id} é ${linha.content_type}, não PNG/JPEG.`, { fileId: id });
+          }
+          imagens.push({ bytes: await storage.get(linha.storage_key), type: linha.content_type, label: `O arquivo ${id}` });
+        }
+        const { pdf, pages } = await imagesToPdf(imagens, { pageSize: request.body.pageSize, margin: request.body.margin });
+        const salvo = await saveFile(deps, request.client.id, pdf, 'application/pdf', nomePdf(request.body.filename, 'imagens.pdf'), {
           source: 'transform',
           pages,
         });

@@ -121,6 +121,18 @@ jobs:
           curl -fsS localhost:8100/v1/pdf/stamp -H "$H" -H "$J" -d @stamp.json | jq -e '.pages == 2'
           jq -n --arg f "$(jq -r .id m.json)" '{file: $f, ranges: ["1", "2"]}' > split.json
           curl -fsS localhost:8100/v1/pdf/split -H "$H" -H "$J" -d @split.json | jq -e '[.files[].pages] == [1, 1]'
+      - name: Imagens viram PDF
+        run: |
+          set -euo pipefail
+          H='Authorization: Bearer df_dev_matheus_123'
+          J='content-type: application/json'
+          echo 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAI0lEQVR4nGNwnDY56vl++3kX41Z/ZOD0eXBtV1DJjrbIw34ArVsNRk2NXWAAAAAASUVORK5CYII=' | base64 -d > foto.png
+          curl -fsS localhost:8100/v1/files -H "$H" -F file=@foto.png | tee img.json
+          jq -n --arg f "$(jq -r .id img.json)" '{files: [$f, $f], pageSize: "A4", margin: 36}' > topdf.json
+          curl -fsS localhost:8100/v1/images/to-pdf -H "$H" -H "$J" -d @topdf.json | tee i.json
+          jq -e '.pages == 2 and .contentType == "application/pdf"' i.json
+          curl -fsS "$(jq -r .downloadUrl i.json)" -o imagens.pdf
+          test "$(head -c 5 imagens.pdf)" = "%PDF-"
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api
