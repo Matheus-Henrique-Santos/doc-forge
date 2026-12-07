@@ -86,7 +86,7 @@ $H = @{ Authorization = 'Bearer df_dev_matheus_123' }
 $corpo = @{ html = '<h1>Orçamento 42</h1><p>Total: R$ 1.234,56</p>'; filename = 'orcamento-42'; options = @{ format = 'A4' } } | ConvertTo-Json -Depth 5
 $pdf = Invoke-RestMethod http://localhost:8100/v1/renders -Method Post -Headers $H `
   -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($corpo))
-Invoke-WebRequest $pdf.downloadUrl -OutFile orcamento-42.pdf
+Invoke-WebRequest $pdf.downloadUrl -UseBasicParsing -OutFile orcamento-42.pdf
 
 # Template + render
 $tpl = @{ html = '<h1>Recibo {{numero}}</h1><p>{{money total}}</p>' } | ConvertTo-Json

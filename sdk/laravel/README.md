@@ -51,9 +51,10 @@ Outros métodos: `uploadFile`, `getFile`, `renderAsync` + `getJob`, `putTemplate
 
 ## Webhook
 
-Registre a rota em `routes/api.php` (sem sessão nem CSRF; em `routes/web.php` cada entrega levaria 419):
+Registre a rota em `routes/web.php` tirando-a da verificação de CSRF (o doc-forge não envia token; sem isso cada entrega levaria 419). A URL a cadastrar no doc-forge fica `https://seu-app/webhooks/doc-forge` — rodando o Laravel no PC, `http://host.docker.internal:8000/webhooks/doc-forge`, porque o doc-forge roda em container.
 
 ```php
+use Illuminate\Foundation\Http\Middleware\ValidateCsrfToken;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
@@ -64,7 +65,7 @@ Route::post('/webhooks/doc-forge', function (Request $request) {
     }
 
     return response()->noContent();
-})->middleware('docforge.webhook');
+})->middleware('docforge.webhook')->withoutMiddleware(ValidateCsrfToken::class);
 ```
 
 O middleware confere o corpo cru com HMAC-SHA256 e recusa com 401 assinatura ausente, errada ou com mais de 5 minutos (`DOC_FORGE_WEBHOOK_TOLERANCE`). Fora de rota, use `WebhookSignature::verify($corpo, $cabecalho, $segredo)`.

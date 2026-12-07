@@ -2,7 +2,7 @@ import { lookup as dnsLookup, type LookupAddress } from 'node:dns';
 import { lookup as dnsLookupAsync } from 'node:dns/promises';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
-import { BlockList, isIPv4 } from 'node:net';
+import { BlockList, isIP, isIPv4 } from 'node:net';
 
 /**
  * Defesa contra SSRF nos webhooks: endereços que não são internet pública (loopback, redes privadas,
@@ -64,7 +64,14 @@ export function postJson(
 ): Promise<number> {
   const alvo = new URL(url);
   const enviar = alvo.protocol === 'https:' ? httpsRequest : httpRequest;
+  // Com IP literal o Node não chama o lookup: a checagem precisa acontecer aqui.
+  const host = alvo.hostname.replace(/^\[|\]$/g, '');
+  if (!allowPrivate && isIP(host) && isPrivateAddress(host)) {
+    return Promise.reject(new BlockedDestinationError(host));
+  }
   return new Promise((resolve, reject) => {
+    // Prazo TOTAL (o timeout do socket só mede ociosidade: um destino lento seguraria a fila).
+    const prazo = setTimeout(() => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })), timeoutMs);
     const req = enviar(
       alvo,
       {
@@ -74,12 +81,16 @@ export function postJson(
         ...(allowPrivate ? {} : { lookup: lookupPublico as never }),
       },
       (res) => {
-        res.resume();
+        clearTimeout(prazo);
         resolve(res.statusCode ?? 0);
+        res.destroy(); // só o status importa: não lê o corpo da resposta
       },
     );
     req.on('timeout', () => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })));
-    req.on('error', reject);
+    req.on('error', (e) => {
+      clearTimeout(prazo);
+      reject(e);
+    });
     req.end(corpo);
   });
 }

@@ -119,6 +119,8 @@ describe('proteção contra SSRF dos webhooks', () => {
     try {
       const erro = await postJson(`http://localhost:${porta}/`, {}, '{}', { timeoutMs: 2000, allowPrivate: false }).catch((e: unknown) => e);
       expect(describeNetworkError(erro)).toBe('destino bloqueado: endereço de rede privada');
+      const literal = await postJson(`http://127.0.0.1:${porta}/`, {}, '{}', { timeoutMs: 2000, allowPrivate: false }).catch((e: unknown) => e);
+      expect(describeNetworkError(literal)).toBe('destino bloqueado: endereço de rede privada');
       expect(acessos).toBe(0);
       expect(await postJson(`http://127.0.0.1:${porta}/`, {}, '{}', { timeoutMs: 2000, allowPrivate: true })).toBe(200);
       expect(acessos).toBe(1);
