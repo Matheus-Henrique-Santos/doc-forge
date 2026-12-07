@@ -15,6 +15,14 @@ import { pdfRoutes } from './routes/pdf.js';
 import { webhooksRoutes } from './routes/webhooks.js';
 import type { PdfRenderer } from './render/renderer.js';
 import type { Storage } from './storage.js';
+import { z } from 'zod';
+
+// Mensagens de validação em português (zod 4). Campo ausente ganha uma frase direta em vez de
+// "esperava um texto, recebeu undefined"; o resto vem do locale pt-BR do próprio zod.
+z.config({
+  ...z.locales.ptBR(),
+  customError: (issue) => (issue.code === 'invalid_type' && issue.input === undefined ? 'Campo obrigatório.' : undefined),
+});
 
 export interface Deps {
   config: Config;
@@ -60,6 +68,12 @@ export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): P
         reply,
         new ProblemError(415, 'unsupported_media_type', 'Envie o arquivo como multipart/form-data no campo "file".'),
       );
+    }
+    if (erro.code === 'FST_ERR_CTP_INVALID_MEDIA_TYPE') {
+      return sendProblem(reply, new ProblemError(415, 'unsupported_media_type', 'Envie o corpo como application/json.'));
+    }
+    if (erro.code === 'FST_ERR_CTP_INVALID_JSON_BODY' || erro.code === 'FST_ERR_CTP_EMPTY_JSON_BODY' || erro instanceof SyntaxError) {
+      return sendProblem(reply, new ProblemError(400, 'invalid_request', 'O corpo não é um JSON válido.'));
     }
     if (erro.code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
       return sendProblem(reply, new ProblemError(413, 'payload_too_large', 'O corpo da requisição é grande demais.'));

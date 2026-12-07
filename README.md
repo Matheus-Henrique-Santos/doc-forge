@@ -144,6 +144,30 @@ Criar a chave de um sistema (é exibida uma vez só):
 docker compose exec api node dist/cli.js create-client --name Torque --scopes files:read,files:write
 ```
 
+### Códigos de erro
+
+Toda resposta de erro é `application/problem+json` com `status`, `code` (estável: trate por ele) e `detail` em português; erros de validação trazem `errors: [{ field, message }]` por campo. Em trabalhos assíncronos, o mesmo `code` aparece em `error.code` do job (mais `lease_expired`, quando o processamento cai 3 vezes no mesmo documento).
+
+| HTTP | `code` | Quando | O que fazer |
+| --- | --- | --- | --- |
+| 400 | `invalid_request` | Campo faltando ou inválido (veja `errors`), JSON quebrado, id que não é UUID | Corrigir a requisição |
+| 400 | `missing_file`, `empty_file` | Upload sem o campo `file` ou vazio | Enviar o arquivo em `multipart/form-data` |
+| 401 | `unauthorized` | Sem `Authorization: Bearer df_...`, chave desconhecida ou desativada | Conferir a chave |
+| 403 | `forbidden` | Chave sem o escopo da rota (`requiredScope`) | Pedir uma chave com o escopo |
+| 404 | `not_found`, `file_not_found`, `job_not_found`, `template_not_found`, `webhook_not_found` | Rota inexistente, recurso de outro cliente ou vencido pela retenção | Conferir o id |
+| 413 | `file_too_large`, `html_too_large`, `template_too_large`, `payload_too_large` | Passou do limite (upload `MAX_UPLOAD_MB`, HTML, template 512 KB, corpo JSON) | Reduzir o conteúdo |
+| 415 | `unsupported_file_type` | Conteúdo não é PDF/PNG/JPEG (conferido pelos bytes, não pelo nome) | Enviar um tipo aceito |
+| 415 | `unsupported_media_type` | Upload sem multipart ou corpo que não é `application/json` | Ajustar o `Content-Type` |
+| 422 | `too_many_pages`, `render_timeout` | Documento acima do limite de páginas ou do tempo de render | Dividir o documento ou simplificar o HTML |
+| 422 | `invalid_template`, `missing_variable`, `invalid_helper_argument` | Handlebars com erro, variável usada sem valor, argumento de helper inválido | Corrigir o template ou os `data` |
+| 422 | `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` | Operação de PDF sobre arquivo errado, protegido, intervalo fora das páginas, carimbo com emoji | Ajustar o arquivo ou os parâmetros |
+| 422 | `not_an_image`, `invalid_image` | Imagens → PDF com arquivo que não é imagem ou está corrompido | Enviar PNG/JPEG válido |
+| 422 | `compress_failed`, `compress_timeout` | Ghostscript não conseguiu ou passou de `COMPRESS_TIMEOUT_MS` | Usar o original |
+| 422 | `webhook_url_not_allowed`, `insecure_webhook_url` | Webhook para rede privada ou sem `https` em produção | Usar URL pública `https` |
+| 503 | `renderer_busy`, `compressor_busy` | Fila de render/compressão cheia (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |
+| 503 | `compressor_unavailable` | Ghostscript ausente no servidor | Avisar o operador |
+| 500 | `internal_error` | Falha inesperada (detalhe só no log) | Tentar de novo; persistindo, avisar o operador |
+
 ## SDKs
 
 - **TypeScript** — [`sdk/typescript`](sdk/typescript): sem dependências (fetch + Web Crypto), tipado, com `verifyWebhook`.
