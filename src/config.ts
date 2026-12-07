@@ -31,6 +31,11 @@ const esquema = z.object({
   JOBS_LEASE_MS: z.coerce.number().int().min(5000).default(120_000),
   GHOSTSCRIPT_PATH: z.string().min(1).default('gs'),
   COMPRESS_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300_000).default(60_000),
+  /** Padrão: liberado fora de production (servidor local em dev/testes), bloqueado em production. */
+  WEBHOOKS_ALLOW_PRIVATE: z
+    .enum(['true', 'false', '1', '0'])
+    .optional()
+    .transform((v) => (v === undefined ? undefined : v === 'true' || v === '1')),
   COMPRESS_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(2),
 });
 

@@ -27,6 +27,11 @@ export interface JobRow {
 
 export const MAX_ATTEMPTS = 3;
 
+/** Espera antes da próxima tentativa de um job: 10 s, 40 s (dobra duas vezes por falha, teto de 10 min). */
+export function jobRetryDelaySeconds(tentativas: number): number {
+  return Math.min(10 * 4 ** Math.max(0, tentativas - 1), 600);
+}
+
 export async function renderAndSave(deps: Deps, clientId: string, p: RenderPayload): Promise<FileRow> {
   const { pdf, pages } = await deps.renderer.render(p.html, p.options);
   return saveFile(deps, clientId, pdf, 'application/pdf', p.filename, { source: 'render', pages, template: p.template });
@@ -72,8 +77,8 @@ export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise
     `UPDATE jobs SET status = 'running', attempts = attempts + 1, locked_until = now() + make_interval(secs => $1::double precision / 1000)
       WHERE id = (
         SELECT id FROM jobs
-         WHERE status = 'queued' OR (status = 'running' AND locked_until < now())
-         ORDER BY created_at
+         WHERE (status = 'queued' AND run_after <= now()) OR (status = 'running' AND locked_until < now())
+         ORDER BY run_after, created_at
          FOR UPDATE SKIP LOCKED
          LIMIT 1)
       RETURNING *`,
@@ -86,12 +91,13 @@ export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise
  * Grava o resultado e, se o trabalho terminou, agenda os webhooks do cliente na MESMA instrução
  * (CTE): ou os dois acontecem, ou nenhum — não há job concluído sem aviso nem aviso sem job.
  */
-async function concluir(deps: Pick<Deps, 'db'>, id: string, campos: { status: JobRow['status']; fileId?: string; error?: JobRow['error'] }) {
+async function concluir(deps: Pick<Deps, 'db'>, id: string, campos: { status: JobRow['status']; fileId?: string; error?: JobRow['error']; retryInSeconds?: number }) {
   const evento = campos.status === 'succeeded' ? 'render.completed' : campos.status === 'failed' ? 'render.failed' : null;
   await deps.db.query(
     `WITH j AS (
        UPDATE jobs SET status = $2, file_id = COALESCE($3, file_id), error = $4, locked_until = NULL,
-              finished_at = CASE WHEN $5::text IS NOT NULL THEN now() ELSE NULL END
+              finished_at = CASE WHEN $5::text IS NOT NULL THEN now() ELSE NULL END,
+              run_after = now() + make_interval(secs => $6)
         WHERE id = $1
         RETURNING id, client_id, status, file_id, error, finished_at)
      INSERT INTO webhook_deliveries (webhook_id, event, payload)
@@ -100,7 +106,7 @@ async function concluir(deps: Pick<Deps, 'db'>, id: string, campos: { status: Jo
               'data', jsonb_build_object('job', jsonb_build_object('id', j.id, 'status', j.status, 'fileId', j.file_id, 'error', j.error)))
        FROM j JOIN webhooks w ON w.client_id = j.client_id AND w.active AND $5::text = ANY (w.events)
       WHERE $5::text IS NOT NULL`,
-    [id, campos.status, campos.fileId ?? null, campos.error ? JSON.stringify(campos.error) : null, evento],
+    [id, campos.status, campos.fileId ?? null, campos.error ? JSON.stringify(campos.error) : null, evento, campos.retryInSeconds ?? 0],
   );
 }
 
@@ -118,7 +124,7 @@ export async function processJob(deps: Deps, job: JobRow): Promise<void> {
         error: { code: erro instanceof ProblemError ? erro.code : 'internal_error', detail: `Falhou após ${job.attempts} tentativas.` },
       });
     } else {
-      await concluir(deps, job.id, { status: 'queued' });
+      await concluir(deps, job.id, { status: 'queued', retryInSeconds: jobRetryDelaySeconds(job.attempts) });
     }
   }
 }

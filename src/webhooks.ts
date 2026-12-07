@@ -1,10 +1,16 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { Deps } from './app.js';
+import { describeNetworkError, postJson } from './netguard.js';
 
 export const WEBHOOK_EVENTS = ['render.completed', 'render.failed'] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 export const MAX_DELIVERY_ATTEMPTS = 8;
 const TIMEOUT_MS = 10_000;
+
+/** Rede privada só é aceita fora de produção (dev/testes com servidor local) ou se liberada explicitamente. */
+export function webhooksAllowPrivate(config: Pick<Deps['config'], 'APP_ENV' | 'WEBHOOKS_ALLOW_PRIVATE'>): boolean {
+  return config.WEBHOOKS_ALLOW_PRIVATE ?? config.APP_ENV !== 'production';
+}
 
 export function generateSecret(): string {
   return `whsec_${randomBytes(24).toString('base64url')}`;
@@ -30,11 +36,12 @@ interface DeliveryRow {
 }
 
 /** Pega até `limite` entregas vencidas (SKIP LOCKED: vários processos não enviam a mesma) e tenta cada uma. */
-export async function deliverDue(deps: Pick<Deps, 'db'>, limite = 20, agora: () => number = Date.now): Promise<number> {
+export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20, agora: () => number = Date.now): Promise<number> {
   const { rows } = await deps.db.query<DeliveryRow>(
     `UPDATE webhook_deliveries d SET attempts = d.attempts + 1, next_attempt_at = now() + interval '5 minutes'
        FROM webhooks w
       WHERE d.webhook_id = w.id
+        AND w.active
         AND d.id IN (SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= now()
                       ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT $1)
       RETURNING d.id, d.event, d.payload, d.attempts, w.url, w.secret`,
@@ -45,23 +52,20 @@ export async function deliverDue(deps: Pick<Deps, 'db'>, limite = 20, agora: () 
     let status: number | null = null;
     let erro: string | null = null;
     try {
-      const resposta = await fetch(entrega.url, {
-        method: 'POST',
-        headers: {
+      status = await postJson(
+        entrega.url,
+        {
           'content-type': 'application/json',
           'user-agent': 'doc-forge-webhooks',
           'docforge-event': entrega.event,
           'docforge-delivery': entrega.id,
           'docforge-signature': sign(entrega.secret, corpo, Math.floor(agora() / 1000)),
         },
-        body: corpo,
-        redirect: 'manual',
-        signal: AbortSignal.timeout(TIMEOUT_MS),
-      });
-      status = resposta.status;
-      await resposta.body?.cancel();
+        corpo,
+        { timeoutMs: TIMEOUT_MS, allowPrivate: webhooksAllowPrivate(deps.config) },
+      );
     } catch (e) {
-      erro = (e as Error).message.slice(0, 300);
+      erro = describeNetworkError(e);
     }
     if (status !== null && status >= 200 && status < 300) {
       await deps.db.query(

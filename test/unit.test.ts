@@ -94,3 +94,41 @@ describe('webhooks: assinatura e espera', () => {
     expect(backoffSeconds(20)).toBe(21_600);
   });
 });
+
+describe('proteção contra SSRF dos webhooks', () => {
+  it('classifica endereços privados, de metadados e mapeados', async () => {
+    const { isPrivateAddress } = await import('../src/netguard.js');
+    for (const ip of ['127.0.0.1', '10.1.2.3', '172.20.0.1', '192.168.0.10', '169.254.169.254', '100.64.0.1', '0.0.0.0', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1']) {
+      expect(isPrivateAddress(ip), ip).toBe(true);
+    }
+    for (const ip of ['8.8.8.8', '200.160.2.3', '2001:4860:4860::8888', '::ffff:8.8.8.8']) {
+      expect(isPrivateAddress(ip), ip).toBe(false);
+    }
+  });
+
+  it('postJson sem liberação recusa loopback antes de conectar', async () => {
+    const { createServer } = await import('node:http');
+    const { postJson, describeNetworkError } = await import('../src/netguard.js');
+    let acessos = 0;
+    const servidor = createServer((_req, res) => {
+      acessos++;
+      res.end();
+    });
+    await new Promise<void>((r) => servidor.listen(0, '127.0.0.1', r));
+    const porta = (servidor.address() as { port: number }).port;
+    try {
+      const erro = await postJson(`http://localhost:${porta}/`, {}, '{}', { timeoutMs: 2000, allowPrivate: false }).catch((e: unknown) => e);
+      expect(describeNetworkError(erro)).toBe('destino bloqueado: endereço de rede privada');
+      expect(acessos).toBe(0);
+      expect(await postJson(`http://127.0.0.1:${porta}/`, {}, '{}', { timeoutMs: 2000, allowPrivate: true })).toBe(200);
+      expect(acessos).toBe(1);
+    } finally {
+      servidor.close();
+    }
+  });
+
+  it('backoff dos jobs cresce e tem teto', async () => {
+    const { jobRetryDelaySeconds } = await import('../src/jobs.js');
+    expect([1, 2, 3, 9].map(jobRetryDelaySeconds)).toEqual([10, 40, 160, 600]);
+  });
+});

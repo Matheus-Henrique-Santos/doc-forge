@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { authenticate, requireScope } from '../auth.js';
 import type { Deps } from '../app.js';
 import { ProblemError } from '../problem.js';
-import { generateSecret, WEBHOOK_EVENTS } from '../webhooks.js';
+import { assertPublicHost } from '../netguard.js';
+import { generateSecret, WEBHOOK_EVENTS, webhooksAllowPrivate } from '../webhooks.js';
 
 interface WebhookRow {
   id: string;
@@ -45,6 +46,14 @@ export function webhooksRoutes(deps: Deps): FastifyPluginAsync {
         const { url, events } = request.body;
         if (config.APP_ENV === 'production' && !url.startsWith('https://')) {
           throw new ProblemError(422, 'insecure_webhook_url', 'Em produção o webhook precisa ser https.');
+        }
+        if (!webhooksAllowPrivate(config)) {
+          try {
+            await assertPublicHost(url);
+          } catch {
+            // Mesma resposta para "não resolve" e "rede privada": não serve de sonda da rede interna.
+            throw new ProblemError(422, 'webhook_url_not_allowed', 'A URL do webhook precisa apontar para um endereço público na internet.');
+          }
         }
         const secret = generateSecret();
         const { rows } = await db.query<WebhookRow>(

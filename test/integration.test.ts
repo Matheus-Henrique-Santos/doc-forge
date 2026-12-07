@@ -16,6 +16,7 @@ import { sweepExpiredFiles } from '../src/files.js';
 import { claimJob, runOnce } from '../src/jobs.js';
 import { deliverDue, sign } from '../src/webhooks.js';
 import { createS3Storage } from '../src/storage.js';
+import { ProblemError } from '../src/problem.js';
 import { pngRuidoso } from './support/png.js';
 
 // RustFS: armazenamento S3-compatível (Apache-2.0); o mesmo do compose.
@@ -71,7 +72,7 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql', '007_job_backoff.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
@@ -500,6 +501,30 @@ describe('render assíncrono', () => {
     await db.query("UPDATE jobs SET status = 'failed' WHERE id = $1", [id]);
   });
 
+  it('erro transitório espera o backoff antes da nova tentativa (não queima as 3 de uma vez)', async () => {
+    await drenar();
+    const id = (await pedir(DEV_KEY, { html: '<p>soluço</p>' })).json().id;
+    const original = deps.renderer.render;
+    deps.renderer.render = async () => {
+      throw new ProblemError(503, 'renderer_busy', 'fila cheia');
+    };
+    try {
+      expect(await runOnce(deps, 60_000)).toBe(true);
+      expect(await runOnce(deps, 60_000)).toBe(false); // ainda não venceu o intervalo
+      const { rows } = await db.query<{ status: string; attempts: number; espera: number }>(
+        'SELECT status, attempts, extract(epoch FROM run_after - now())::float AS espera FROM jobs WHERE id = $1',
+        [id],
+      );
+      expect(rows[0]).toMatchObject({ status: 'queued', attempts: 1 });
+      expect(rows[0]!.espera).toBeGreaterThan(5);
+    } finally {
+      deps.renderer.render = original;
+    }
+    await db.query('UPDATE jobs SET run_after = now() WHERE id = $1', [id]);
+    expect(await runOnce(deps, 60_000)).toBe(true);
+    expect((await consultar(DEV_KEY, id)).json()).toMatchObject({ status: 'succeeded', attempts: 2 });
+  });
+
   it('trabalho de outro cliente → 404; sem escopo → 403', async () => {
     const id = (await pedir(DEV_KEY, { html: '<p>meu</p>' })).json().id;
     const { key } = await createClient(db, 'Vizinho jobs', ['renders:write']);
@@ -587,10 +612,39 @@ describe('webhooks', () => {
     await req(key, 'POST', '/v1/renders', { html: '<p>sem aviso</p>', async: true });
     await runOnce(deps, 60_000);
     expect((await db.query('SELECT count(*)::int AS n FROM webhook_deliveries WHERE webhook_id = $1', [id])).rows[0].n).toBe(2);
+    // desativado: a entrega pendente antiga também não sai mais
+    await db.query('UPDATE webhook_deliveries SET next_attempt_at = now() WHERE webhook_id = $1', [id]);
+    const antes = recebidos.length;
+    expect(await deliverDue(deps)).toBe(0);
+    expect(recebidos).toHaveLength(antes);
 
     const { key: vizinho } = await createClient(db, 'Vizinho webhooks', ['renders:write']);
     expect((await req(vizinho, 'GET', `/v1/webhooks/${id}/deliveries`)).statusCode).toBe(404);
     expect((await req(vizinho, 'DELETE', `/v1/webhooks/${id}`)).statusCode).toBe(404);
     expect((await req(vizinho, 'POST', '/v1/webhooks', { url: 'ftp://x.test/a' })).statusCode).toBe(400);
+  });
+  it('em produção recusa rede privada no cadastro e na entrega, sem tocar no destino', async () => {
+    const producao: Deps = { ...deps, config: { ...deps.config, APP_ENV: 'production', WEBHOOKS_ALLOW_PRIVATE: undefined } };
+    const appProd = await buildApp(producao);
+    try {
+      const { key } = await createClient(db, 'Sistema SSRF', ['renders:write']);
+      for (const url of ['https://127.0.0.1/x', 'https://169.254.169.254/latest/meta-data', 'https://10.0.0.5:8443/', 'https://[::1]/', 'https://localhost/']) {
+        const r = await appProd.inject({ method: 'POST', url: '/v1/webhooks', headers: auth(key), payload: { url } });
+        expect(r.statusCode, url).toBe(422);
+        expect(r.json().code).toBe('webhook_url_not_allowed');
+      }
+      // Webhook gravado antes (ou DNS trocado depois do cadastro): a entrega também é barrada no connect.
+      respostaStatus = 204;
+      const criado = await req(key, 'POST', '/v1/webhooks', { url: `${base}/hooks/interno` });
+      await req(key, 'POST', '/v1/renders', { html: '<p>ssrf</p>', async: true });
+      expect(await runOnce(deps, 60_000)).toBe(true);
+      const antes = recebidos.length;
+      expect(await deliverDue(producao)).toBe(1);
+      expect(recebidos).toHaveLength(antes);
+      const [entrega] = (await req(key, 'GET', `/v1/webhooks/${criado.json().id}/deliveries`)).json().deliveries;
+      expect(entrega).toMatchObject({ status: 'pending', lastStatus: null, lastError: 'destino bloqueado: endereço de rede privada' });
+    } finally {
+      await appProd.close();
+    }
   });
 });
