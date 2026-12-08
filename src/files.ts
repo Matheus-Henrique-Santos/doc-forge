@@ -51,8 +51,18 @@ export async function saveFile(
   return rows[0]!;
 }
 
+/**
+ * Validade da URL assinada em segundos: SIGNED_URL_TTL, mas nunca além do
+ * expires_at do arquivo (depois disso a varredura apaga o objeto e o link
+ * viraria 404 no S3 em vez de expirar).
+ */
+export function downloadUrlTtl(configTtl: number, expiresAt: Date, agora = Date.now()): number {
+  const restante = Math.floor((expiresAt.getTime() - agora) / 1000);
+  return Math.max(1, Math.min(configTtl, restante));
+}
+
 export async function presentFile({ storage, config }: Deps, linha: FileRow) {
-  const ttl = config.SIGNED_URL_TTL;
+  const ttl = downloadUrlTtl(config.SIGNED_URL_TTL, linha.expires_at);
   return {
     id: linha.id,
     filename: linha.filename,

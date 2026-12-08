@@ -30,7 +30,8 @@ try {
   await df.render({ template: 'recibo', data: { numero: 8, total: 990 } });
 } catch (e) {
   if (e instanceof DocForgeError && e.code === 'missing_variable') console.error(e.detail);
-  if (e instanceof DocForgeError && e.retryable) {/* fila cheia: tente de novo */}
+  // retryable: 429, 502–504 ou sem resposta (status 0, code network_error | timeout)
+  if (e instanceof DocForgeError && e.retryable) {/* tente de novo mais tarde */}
 }
 
 // Fila + espera (ou webhook)

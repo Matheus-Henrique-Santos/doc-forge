@@ -65,6 +65,21 @@ describe('DocForge', () => {
     expect(erro.retryable).toBe(true);
   });
 
+  it('falha de rede e timeout viram DocForgeError status 0 e retryable', async () => {
+    const recusada: typeof fetch = async () => {
+      throw new TypeError('fetch failed');
+    };
+    const erro = (await new DocForge({ apiKey: 'k', fetch: recusada }).me().catch((e: unknown) => e)) as DocForgeError;
+    expect(erro).toBeInstanceOf(DocForgeError);
+    expect(erro).toMatchObject({ status: 0, code: 'network_error', detail: 'fetch failed', retryable: true });
+
+    const lenta: typeof fetch = async () => {
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+    };
+    const t = (await new DocForge({ apiKey: 'k', fetch: lenta, timeoutMs: 50 }).me().catch((e: unknown) => e)) as DocForgeError;
+    expect(t).toMatchObject({ status: 0, code: 'timeout', retryable: true });
+  });
+
   it('upload vai em multipart no campo file', async () => {
     const { impl, chamadas } = fakeFetch([{ status: 201, body: arquivo }]);
     await new DocForge({ apiKey: 'k', fetch: impl }).uploadFile(new TextEncoder().encode('%PDF-1.4'), 'a.pdf');

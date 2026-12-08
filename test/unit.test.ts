@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
+import { downloadUrlTtl } from '../src/files.js';
 import { detectType, safeFilename } from '../src/filetype.js';
 import { DEV_KEY, generateKey, hashKey, isKeyFormat, keyPrefix, parseScopes } from '../src/keys.js';
 
@@ -163,5 +164,18 @@ describe('limite de requisições por cliente (token bucket)', () => {
     t += 5000; // a e b recarregaram: podados quando c chega
     expect(limiter.take('c').allowed).toBe(true);
     expect(limiter.take('a').allowed).toBe(true);
+  });
+});
+
+describe('validade da URL assinada', () => {
+  const agora = Date.parse('2026-12-08T12:00:00Z');
+  it('usa SIGNED_URL_TTL quando o arquivo vence depois', () => {
+    expect(downloadUrlTtl(900, new Date(agora + 3_600_000), agora)).toBe(900);
+  });
+  it('não passa do expires_at do arquivo', () => {
+    expect(downloadUrlTtl(900, new Date(agora + 120_500), agora)).toBe(120);
+  });
+  it('arquivo a menos de 1 s de vencer ainda recebe 1 s (o S3 recusa 0)', () => {
+    expect(downloadUrlTtl(900, new Date(agora + 300), agora)).toBe(1);
   });
 });

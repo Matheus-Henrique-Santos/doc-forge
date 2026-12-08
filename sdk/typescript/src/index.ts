@@ -111,9 +111,9 @@ export class DocForgeError extends Error {
     this.name = 'DocForgeError';
   }
 
-  /** Vale tentar de novo mais tarde (fila cheia, serviço fora)? */
+  /** Vale tentar de novo mais tarde (fila cheia, serviço fora, falha de rede)? */
   get retryable(): boolean {
-    return this.status === 503 || this.status === 502 || this.status === 504 || this.status === 429;
+    return this.status === 0 || this.status === 503 || this.status === 502 || this.status === 504 || this.status === 429;
   }
 }
 
@@ -255,12 +255,24 @@ export class DocForge {
       headers['content-type'] = 'application/json';
       payload = JSON.stringify(body);
     }
-    const resposta = await this.fetchImpl(this.baseUrl + path, {
-      method,
-      headers,
-      body: payload,
-      signal: AbortSignal.timeout(this.timeoutMs),
-    });
+    let resposta: Response;
+    try {
+      resposta = await this.fetchImpl(this.baseUrl + path, {
+        method,
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (e) {
+      // Sem resposta HTTP (DNS, conexão recusada, timeout): status 0, sempre retryable.
+      const timeout = e instanceof Error && e.name === 'TimeoutError';
+      throw new DocForgeError(
+        0,
+        timeout ? 'timeout' : 'network_error',
+        timeout ? `sem resposta em ${this.timeoutMs} ms` : e instanceof Error ? e.message : String(e),
+        { cause: e },
+      );
+    }
     if (!resposta.ok) {
       const texto = await resposta.text();
       let problema: Record<string, unknown> = {};

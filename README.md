@@ -68,6 +68,8 @@ curl -s http://localhost:8100/v1/files \
 }
 ```
 
+O link de download vale `SIGNED_URL_TTL` segundos (padrão 15 min), mas nunca além do `expiresAt` do arquivo; para um link novo, faça `GET /v1/files/{id}` de novo.
+
 ### HTML → PDF
 
 O HTML precisa ser autossuficiente: o render roda **sem JavaScript e sem rede**, então CSS vai em `<style>` e imagens/fontes em `data:` URI. Limites: 2 MB de HTML, 50 páginas, 15 s.
