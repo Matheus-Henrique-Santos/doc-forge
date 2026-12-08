@@ -12,7 +12,7 @@ import { loadConfig, type Config } from '../src/config.js';
 import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { createChromiumRenderer, type PdfRenderer } from '../src/render/renderer.js';
-import { sweepExpiredFiles } from '../src/files.js';
+import { sweepAllExpiredFiles, sweepExpiredFiles } from '../src/files.js';
 import { claimJob, processJob, runOnce, startBackground } from '../src/jobs.js';
 import { deliverDue, sign } from '../src/webhooks.js';
 import { createS3Storage } from '../src/storage.js';
@@ -719,5 +719,73 @@ describe('webhooks', () => {
     } finally {
       await appProd.close();
     }
+  });
+});
+
+describe('cota por cliente', () => {
+  it('429 rate_limited com Retry-After depois da rajada; outro cliente não é afetado', async () => {
+    const limitado = await buildApp({ ...deps, config: { ...config, RATE_LIMIT_PER_MINUTE: 3, RATE_LIMIT_BURST: 0 } });
+    try {
+      const { key: a } = await createClient(db, 'Apressado', ['files:read']);
+      const { key: b } = await createClient(db, 'Calmo', ['files:read']);
+      const me = (chave: string) => limitado.inject({ method: 'GET', url: '/v1/me', headers: auth(chave) });
+      const status = [];
+      for (let i = 0; i < 3; i++) status.push((await me(a)).statusCode);
+      expect(status).toEqual([200, 200, 200]);
+      const r = await me(a);
+      expect(r.statusCode).toBe(429);
+      expect(r.headers['content-type']).toContain('application/problem+json');
+      expect(Number(r.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+      expect(r.headers['ratelimit-remaining']).toBe('0');
+      expect(r.json()).toMatchObject({ status: 429, code: 'rate_limited' });
+      // A cota é por cliente: o outro segue normal, e chave inválida continua 401 (não gasta cota de ninguém).
+      const outro = await me(b);
+      expect(outro.statusCode).toBe(200);
+      expect(outro.headers['ratelimit-limit']).toBe('3');
+      expect((await me('df_live_naoexiste123456')).statusCode).toBe(401);
+    } finally {
+      await limitado.close();
+    }
+  });
+
+  it('juntar acima de MERGE_MAX_TOTAL_MB → 413 merge_too_large sem gerar arquivo', async () => {
+    const pequeno = await buildApp({ ...deps, config: { ...config, MERGE_MAX_TOTAL_MB: 1 } });
+    try {
+      const doc = await PDFDocument.create();
+      doc.addPage([595, 842]);
+      // PDF válido + 600 KB de espaço depois do %%EOF: cada um passa no upload (1 MB), juntos não.
+      const grande = Buffer.concat([Buffer.from(await doc.save()), Buffer.alloc(600_000, 0x20)]);
+      const a = (await upload(DEV_KEY, grande, 'a.pdf')).json().id;
+      const b = (await upload(DEV_KEY, grande, 'b.pdf')).json().id;
+      const antes = (await db.query('SELECT count(*)::int AS n FROM files')).rows[0].n;
+      const r = await pequeno.inject({ method: 'POST', url: '/v1/pdf/merge', headers: auth(DEV_KEY), payload: { files: [a, b] } });
+      expect(r.statusCode).toBe(413);
+      expect(r.json()).toMatchObject({ code: 'merge_too_large', maxBytes: 1024 * 1024 });
+      expect(r.json().totalBytes).toBeGreaterThan(1_200_000);
+      expect((await db.query('SELECT count(*)::int AS n FROM files')).rows[0].n).toBe(antes);
+    } finally {
+      await pequeno.close();
+    }
+  });
+
+  it('job nunca mostra arquivo de outro cliente, mesmo com file_id trocado no banco', async () => {
+    const { key } = await createClient(db, 'Dono do arquivo', ['files:write', 'files:read']);
+    const alheio = (await upload(key, PDF, 'segredo.pdf')).json().id;
+    const devId = (await app.inject({ method: 'GET', url: '/v1/me', headers: auth(DEV_KEY) })).json().id;
+    const { rows } = await db.query<{ id: string }>(
+      "INSERT INTO jobs (client_id, kind, payload, status, file_id, finished_at) VALUES ($1, 'render', '{}', 'succeeded', $2, now()) RETURNING id",
+      [devId, alheio],
+    );
+    const r = await app.inject({ method: 'GET', url: `/v1/jobs/${rows[0]!.id}`, headers: auth(DEV_KEY) });
+    expect(r.statusCode).toBe(200);
+    expect(r.json()).toMatchObject({ status: 'succeeded', file: null });
+  });
+
+  it('varredura de retenção esvazia o acúmulo em lotes', async () => {
+    const ids = [];
+    for (let i = 0; i < 5; i++) ids.push((await upload(DEV_KEY, PDF, `velho-${i}.pdf`)).json().id);
+    await db.query("UPDATE files SET expires_at = now() - interval '1 day' WHERE id = ANY($1::uuid[])", [ids]);
+    expect(await sweepAllExpiredFiles(deps, 2)).toBeGreaterThanOrEqual(5);
+    expect((await db.query('SELECT 1 FROM files WHERE expires_at <= now()')).rowCount).toBe(0);
   });
 });

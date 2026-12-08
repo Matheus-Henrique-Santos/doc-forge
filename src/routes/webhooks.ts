@@ -28,7 +28,7 @@ export function webhooksRoutes(deps: Deps): FastifyPluginAsync {
 
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
-    app.addHook('onRequest', authenticate(db));
+    app.addHook('onRequest', authenticate(deps.db, deps.rateLimiter));
     const escopo = { preHandler: requireScope('renders:write') };
     const params = z.object({ id: z.uuid() });
 

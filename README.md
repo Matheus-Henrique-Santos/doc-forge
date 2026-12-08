@@ -132,7 +132,9 @@ $ok = abs(time() - $t) <= 300
     && hash_equals(hash_hmac('sha256', $t . '.' . $request->getContent(), config('services.doc_forge.webhook_secret')), $v1);
 ```
 
-Retenção: todo arquivo tem `expiresAt` (`FILE_RETENTION_DAYS`, padrão 30 dias). Vencido, responde `404` e uma varredura periódica apaga o objeto e o registro.
+Retenção: todo arquivo tem `expiresAt` (`FILE_RETENTION_DAYS`, padrão 30 dias). Vencido, responde `404` e uma varredura periódica apaga o objeto e o registro, em lotes de 100 até não sobrar nenhum vencido.
+
+Cota por cliente: cada chave tem um balde de `RATE_LIMIT_BURST` requisições (padrão = o limite por minuto) que se recarrega a `RATE_LIMIT_PER_MINUTE` por minuto (padrão 600; `0` desliga). Toda resposta autenticada traz `RateLimit-Limit` e `RateLimit-Remaining`; acima da cota vem `429 rate_limited` com `Retry-After`. O balde fica na memória do processo: com N réplicas, o teto efetivo é N vezes o configurado.
 
 Comprimir devolve `compressed`, `bytesBefore` e `bytesAfter`; se o Ghostscript não conseguir diminuir, o arquivo novo é cópia do original (`compressed: false`). Roda com `-dSAFER` (o PDF não lê nem grava arquivos do servidor), sem shell, com tempo máximo (`COMPRESS_TIMEOUT_MS`, 60 s) e no máximo `COMPRESS_CONCURRENCY` (2) ao mesmo tempo. Códigos: `compress_failed` e `compress_timeout` (422), `compressor_busy` e `compressor_unavailable` (503).
 
@@ -156,6 +158,7 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 403 | `forbidden` | Chave sem o escopo da rota (`requiredScope`) | Pedir uma chave com o escopo |
 | 404 | `not_found`, `file_not_found`, `job_not_found`, `template_not_found`, `webhook_not_found` | Rota inexistente, recurso de outro cliente ou vencido pela retenção | Conferir o id |
 | 413 | `file_too_large`, `html_too_large`, `template_too_large`, `payload_too_large` | Passou do limite (upload `MAX_UPLOAD_MB`, HTML, template 512 KB, corpo JSON) | Reduzir o conteúdo |
+| 413 | `merge_too_large` | Arquivos de um `merge` somam mais que `MERGE_MAX_TOTAL_MB` (padrão 100) (`totalBytes`, `maxBytes`) | Juntar em partes ou comprimir antes |
 | 415 | `unsupported_file_type` | Conteúdo não é PDF/PNG/JPEG (conferido pelos bytes, não pelo nome) | Enviar um tipo aceito |
 | 415 | `unsupported_media_type` | Upload sem multipart ou corpo que não é `application/json` | Ajustar o `Content-Type` |
 | 422 | `too_many_pages`, `render_timeout` | Documento acima do limite de páginas ou do tempo de render | Dividir o documento ou simplificar o HTML |
@@ -164,6 +167,7 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 422 | `not_an_image`, `invalid_image` | Imagens → PDF com arquivo que não é imagem ou está corrompido | Enviar PNG/JPEG válido |
 | 422 | `compress_failed`, `compress_timeout` | Ghostscript não conseguiu ou passou de `COMPRESS_TIMEOUT_MS` | Usar o original |
 | 422 | `webhook_url_not_allowed`, `insecure_webhook_url` | Webhook para rede privada ou sem `https` em produção | Usar URL pública `https` |
+| 429 | `rate_limited` | Cliente passou da cota (`RATE_LIMIT_PER_MINUTE`, padrão 600/min); cabeçalho `Retry-After` e `retryAfterSeconds` | Esperar os segundos indicados |
 | 503 | `renderer_busy`, `compressor_busy` | Fila de render/compressão cheia (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |
 | 503 | `compressor_unavailable` | Ghostscript ausente no servidor | Avisar o operador |
 | 500 | `internal_error` | Falha inesperada (detalhe só no log) | Tentar de novo; persistindo, avisar o operador |

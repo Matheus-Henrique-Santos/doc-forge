@@ -1,5 +1,5 @@
 import type { Deps } from './app.js';
-import { presentFile, saveFile, sweepExpiredFiles, type FileRow } from './files.js';
+import { presentFile, saveFile, sweepAllExpiredFiles, type FileRow } from './files.js';
 import { ProblemError } from './problem.js';
 import type { RenderOptions } from './render/renderer.js';
 import { deliverDue } from './webhooks.js';
@@ -54,7 +54,11 @@ export async function findJob(deps: Pick<Deps, 'db'>, clientId: string, id: stri
 export async function presentJob(deps: Deps, job: JobRow) {
   let file = null;
   if (job.file_id) {
-    const { rows } = await deps.db.query<FileRow>('SELECT * FROM files WHERE id = $1 AND expires_at > now()', [job.file_id]);
+    // Filtra pelo dono do job: mesmo com um file_id errado gravado, nunca expõe arquivo de outro cliente.
+    const { rows } = await deps.db.query<FileRow>('SELECT * FROM files WHERE id = $1 AND client_id = $2 AND expires_at > now()', [
+      job.file_id,
+      job.client_id,
+    ]);
     if (rows[0]) file = await presentFile(deps, rows[0]);
   }
   return {
@@ -217,7 +221,7 @@ export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) =
 
   const varrer = async () => {
     try {
-      const n = await sweepExpiredFiles(deps);
+      const n = await sweepAllExpiredFiles(deps, 100, () => parado);
       if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
     } catch (erro) {
       log('falha na varredura de retenção', erro);

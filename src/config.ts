@@ -39,6 +39,12 @@ const esquema = z.object({
   COMPRESS_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(2),
   /** Entregas de webhook enviadas ao mesmo tempo (laço próprio, separado da fila de renders). */
   WEBHOOK_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(4),
+  /** Requisições por minuto por cliente (token bucket em memória, por processo); 0 desliga. */
+  RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(0).max(100_000).default(600),
+  /** Rajada máxima (fichas do balde); 0 = igual ao limite por minuto. */
+  RATE_LIMIT_BURST: z.coerce.number().int().min(0).max(100_000).default(0),
+  /** Soma máxima dos arquivos de entrada de um POST /v1/pdf/merge. */
+  MERGE_MAX_TOTAL_MB: z.coerce.number().int().min(1).max(1000).default(100),
 });
 
 export type Config = z.infer<typeof esquema>;

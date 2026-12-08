@@ -66,6 +66,9 @@ services:
       COMPRESS_CONCURRENCY: ${COMPRESS_CONCURRENCY:-2}
       WEBHOOK_CONCURRENCY: ${WEBHOOK_CONCURRENCY:-4}
       FILE_RETENTION_DAYS: ${FILE_RETENTION_DAYS:-30}
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-600}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-0}
+      MERGE_MAX_TOTAL_MB: ${MERGE_MAX_TOTAL_MB:-100}
     # Webhooks para um servidor no seu PC: http://host.docker.internal:<porta> (Docker Desktop já resolve;
     # no Docker Engine do Linux/WSL este mapeamento faz o mesmo).
     extra_hosts:

@@ -40,7 +40,7 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
 
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
-    app.addHook('onRequest', authenticate(db));
+    app.addHook('onRequest', authenticate(deps.db, deps.rateLimiter));
     const escopo = { preHandler: requireScope('pdf:write') };
 
     app.post(
@@ -50,6 +50,17 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
         schema: { body: z.object({ files: z.array(z.uuid()).min(2).max(20), filename: z.string().max(200).optional() }).strict() },
       },
       async (request, reply) => {
+        // Soma conferida pelos metadados antes de baixar qualquer byte do armazenamento.
+        const linhas = [];
+        for (const id of request.body.files) linhas.push(await linhaDoCliente(request.client.id, id));
+        const total = linhas.reduce((soma, l) => soma + Number(l.size_bytes), 0);
+        const maximo = deps.config.MERGE_MAX_TOTAL_MB * 1024 * 1024;
+        if (total > maximo) {
+          throw new ProblemError(413, 'merge_too_large', `Os arquivos somam ${(total / 1048576).toFixed(1)} MB; o limite para juntar é ${deps.config.MERGE_MAX_TOTAL_MB} MB.`, {
+            totalBytes: total,
+            maxBytes: maximo,
+          });
+        }
         const docs = [];
         for (const id of request.body.files) docs.push((await carregar(request.client.id, id)).doc);
         const { pdf, pages } = await mergePdfs(docs);

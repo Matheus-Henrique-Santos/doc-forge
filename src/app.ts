@@ -15,6 +15,7 @@ import { pdfRoutes } from './routes/pdf.js';
 import { webhooksRoutes } from './routes/webhooks.js';
 import type { PdfRenderer } from './render/renderer.js';
 import type { Storage } from './storage.js';
+import { createRateLimiter, type RateLimiter } from './ratelimit.js';
 import { z } from 'zod';
 
 // Mensagens de validação em português (zod 4). Campo ausente ganha uma frase direta em vez de
@@ -29,9 +30,17 @@ export interface Deps {
   db: Db;
   storage: Storage;
   renderer: PdfRenderer;
+  /** Opcional: sem ele o app cria um a partir de RATE_LIMIT_PER_MINUTE/RATE_LIMIT_BURST. */
+  rateLimiter?: RateLimiter;
 }
 
-export async function buildApp(deps: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
+export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
+  const deps: Deps = {
+    ...depsEntrada,
+    rateLimiter:
+      depsEntrada.rateLimiter ??
+      createRateLimiter({ perMinute: depsEntrada.config.RATE_LIMIT_PER_MINUTE, burst: depsEntrada.config.RATE_LIMIT_BURST }),
+  };
   const app = Fastify({
     logger: opcoes.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,
     bodyLimit: 1024 * 1024,
@@ -127,6 +136,7 @@ const ERROS: Record<string, string> = {
   403: 'A chave não tem o escopo exigido',
   404: 'Não existe ou é de outro cliente',
   422: 'Regra violada (ver `code`)',
+  429: 'Limite de requisições do cliente atingido (`rate_limited`, com Retry-After)',
 };
 const PROBLEMA = {
   type: 'object',

@@ -19,6 +19,7 @@ const TITULOS: Record<number, string> = {
   404: 'Não encontrado',
   413: 'Conteúdo grande demais',
   422: 'Não foi possível processar',
+  429: 'Muitas requisições',
   415: 'Tipo de arquivo não suportado',
   500: 'Erro interno',
   503: 'Serviço indisponível',

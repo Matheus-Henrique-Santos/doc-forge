@@ -12,13 +12,14 @@ const MAX_TEMPLATE_BYTES = 512 * 1024;
 
 const dados = z.record(z.string(), z.unknown());
 
-export function templatesRoutes({ db }: Deps): FastifyPluginAsync {
+export function templatesRoutes(deps: Deps): FastifyPluginAsync {
+  const { db } = deps;
   const naoEncontrado = (nome: string, versao?: number) =>
     new ProblemError(404, 'template_not_found', versao ? `Template ${nome} v${versao} não encontrado.` : `Template ${nome} não encontrado.`);
 
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
-    app.addHook('onRequest', authenticate(db));
+    app.addHook('onRequest', authenticate(deps.db, deps.rateLimiter));
 
     app.put(
       '/v1/templates/:name',

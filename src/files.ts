@@ -90,3 +90,21 @@ export async function sweepExpiredFiles({ db, storage }: Pick<Deps, 'db' | 'stor
   }
   return apagados;
 }
+
+/**
+ * Varre em lotes até não sobrar arquivo vencido (antes: 100 por hora, o que nunca alcançava um
+ * acúmulo grande). `parar` permite interromper entre lotes no desligamento.
+ */
+export async function sweepAllExpiredFiles(
+  deps: Pick<Deps, 'db' | 'storage'>,
+  lote = 100,
+  parar: () => boolean = () => false,
+): Promise<number> {
+  let total = 0;
+  while (!parar()) {
+    const n = await sweepExpiredFiles(deps, lote);
+    total += n;
+    if (n < lote) break;
+  }
+  return total;
+}

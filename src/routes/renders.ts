@@ -55,7 +55,7 @@ const corpo = z.object({
 export function rendersRoutes(deps: Deps): FastifyPluginAsync {
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
-    app.addHook('onRequest', authenticate(deps.db));
+    app.addHook('onRequest', authenticate(deps.db, deps.rateLimiter));
 
     app.post(
       '/v1/renders',

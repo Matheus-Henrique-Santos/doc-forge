@@ -134,3 +134,34 @@ describe('proteção contra SSRF dos webhooks', () => {
     expect([1, 2, 3, 9].map(jobRetryDelaySeconds)).toEqual([10, 40, 160, 600]);
   });
 });
+
+describe('limite de requisições por cliente (token bucket)', () => {
+  it('gasta a rajada, recusa com Retry-After e recarrega com o tempo', async () => {
+    const { createRateLimiter } = await import('../src/ratelimit.js');
+    let t = 0;
+    const limiter = createRateLimiter({ perMinute: 60, burst: 3 }, () => t);
+    expect([1, 2, 3].map(() => limiter.take('a').allowed)).toEqual([true, true, true]);
+    const bloqueado = limiter.take('a');
+    expect(bloqueado).toMatchObject({ allowed: false, remaining: 0, limit: 3, retryAfterSeconds: 1 });
+    expect(limiter.take('b').allowed).toBe(true); // outro cliente tem balde próprio
+    t += 1000; // 60/min = 1 ficha por segundo
+    expect(limiter.take('a')).toMatchObject({ allowed: true, remaining: 0 });
+    t += 60_000;
+    expect(limiter.take('a').remaining).toBe(2); // recarrega até a rajada, não além
+  });
+
+  it('0 desliga; baldes cheios são podados ao passar do teto de chaves', async () => {
+    const { createRateLimiter } = await import('../src/ratelimit.js');
+    const desligado = createRateLimiter({ perMinute: 0 });
+    expect(desligado.enabled).toBe(false);
+    for (let i = 0; i < 1000; i++) expect(desligado.take('x').allowed).toBe(true);
+
+    let t = 0;
+    const limiter = createRateLimiter({ perMinute: 60, burst: 1, maxKeys: 2 }, () => t);
+    limiter.take('a');
+    limiter.take('b');
+    t += 5000; // a e b recarregaram: podados quando c chega
+    expect(limiter.take('c').allowed).toBe(true);
+    expect(limiter.take('a').allowed).toBe(true);
+  });
+});

@@ -11,7 +11,7 @@ export function filesRoutes(deps: Deps): FastifyPluginAsync {
   const { db } = deps;
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
-    app.addHook('onRequest', authenticate(db));
+    app.addHook('onRequest', authenticate(deps.db, deps.rateLimiter));
 
     app.post('/v1/files', { preHandler: requireScope('files:write') }, async (request, reply) => {
       const parte = await request.file();
