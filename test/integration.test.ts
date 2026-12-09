@@ -160,6 +160,28 @@ describe('arquivos', () => {
     expect(g.json().code).toBe('file_not_found');
   });
 
+  it('content: baixa pela API com a chave (sem passar pelo endereço público do armazenamento)', async () => {
+    const r = await upload(DEV_KEY, PDF, 'Orçamento 42.pdf');
+    const id = r.json().id;
+    const c = await app.inject({ method: 'GET', url: `/v1/files/${id}/content`, headers: auth(DEV_KEY) });
+    expect(c.statusCode).toBe(200);
+    expect(c.headers['content-type']).toBe('application/pdf');
+    expect(c.headers['content-disposition']).toBe("attachment; filename*=UTF-8''Or%C3%A7amento%2042.pdf");
+    expect(c.headers['x-content-type-options']).toBe('nosniff');
+    expect(c.headers['cache-control']).toBe('private, no-store');
+    expect(c.rawPayload.equals(PDF)).toBe(true);
+
+    const { key: outro } = await createClient(db, 'Outro', ['files:read']);
+    const alheio = await app.inject({ method: 'GET', url: `/v1/files/${id}/content`, headers: auth(outro) });
+    expect(alheio.statusCode).toBe(404);
+    expect(alheio.json().code).toBe('file_not_found');
+
+    const { key: semLeitura } = await createClient(db, 'SoRender', ['renders:write']);
+    const proibido = await app.inject({ method: 'GET', url: `/v1/files/${id}/content`, headers: auth(semLeitura) });
+    expect(proibido.statusCode).toBe(403);
+    expect(proibido.json()).toMatchObject({ requiredScope: 'files:read' });
+  });
+
   it('escopo: só leitura não envia', async () => {
     const { key } = await createClient(db, 'Leitor', ['files:read']);
     const r = await upload(key, PDF);
@@ -217,6 +239,18 @@ describe('renderização HTML → PDF', () => {
 
     const g = await app.inject({ method: 'GET', url: `/v1/files/${corpo.id}`, headers: auth(DEV_KEY) });
     expect(g.json()).toMatchObject({ source: 'render', pages: 1 });
+  });
+
+  it('formato A5 (recibo) gera página de 148 × 210 mm', async () => {
+    const r = await render(DEV_KEY, { html: '<p>Recibo</p>', options: { format: 'A5', printBackground: true } });
+    expect(r.statusCode).toBe(201);
+    const c = await app.inject({ method: 'GET', url: `/v1/files/${r.json().id}/content`, headers: auth(DEV_KEY) });
+    const pagina = (await PDFDocument.load(c.rawPayload)).getPage(0).getSize();
+    // 148 × 210 mm ≈ 419,5 × 595,3 pt (o Chromium arredonda em polegadas); A4 seria 595 × 842.
+    expect(pagina.width).toBeGreaterThan(415);
+    expect(pagina.width).toBeLessThan(425);
+    expect(pagina.height).toBeGreaterThan(590);
+    expect(pagina.height).toBeLessThan(600);
   });
 
   it('nome padrão e opções padrão', async () => {

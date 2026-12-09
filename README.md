@@ -32,6 +32,7 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | GET | `/v1/me` | qualquer | Cliente dono da chave e escopos |
 | POST | `/v1/files` | `files:write` | Envia PDF, PNG ou JPEG (multipart, campo `file`, até 20 MB) |
 | GET | `/v1/files/{id}` | `files:read` | Metadados + `downloadUrl` assinada (15 min) |
+| GET | `/v1/files/{id}/content` | `files:read` | Conteúdo pela própria API (para quem não alcança o armazenamento, ex.: outro container) |
 | POST | `/v1/renders` | `renders:write` | HTML ou template + dados → PDF; o PDF vira um arquivo (`source: "render"`, `pages`, `template`); com `"async": true` responde `202` e entra na fila |
 | GET | `/v1/jobs/{id}` | `renders:write` | Situação do render assíncrono: `queued`, `running`, `succeeded` (com `file`) ou `failed` (com `error`) |
 | POST | `/v1/webhooks` | `renders:write` | Cadastra URL para `render.completed` / `render.failed`; devolve o `secret` (só nesta resposta) |
@@ -68,7 +69,7 @@ curl -s http://localhost:8100/v1/files \
 }
 ```
 
-O link de download vale `SIGNED_URL_TTL` segundos (padrão 15 min), mas nunca além do `expiresAt` do arquivo; para um link novo, faça `GET /v1/files/{id}` de novo.
+O link de download vale `SIGNED_URL_TTL` segundos (padrão 15 min), mas nunca além do `expiresAt` do arquivo; para um link novo, faça `GET /v1/files/{id}` de novo. Quem chama de dentro de outra rede (ex.: um container que não enxerga o endereço público do armazenamento) baixa por `GET /v1/files/{id}/content` com a chave.
 
 ### HTML → PDF
 
@@ -104,7 +105,7 @@ curl.exe -s http://localhost:8100/v1/files -H "Authorization: Bearer df_dev_math
 
 Erros chegam como exceção; o JSON do problema fica em `$_.ErrorDetails.Message`.
 
-`options`: `format` (`A4`, `Letter`, `Legal`), `landscape`, `printBackground` (padrão `true`), `scale` (0.1–2) e `margin` (`top`/`right`/`bottom`/`left` em `px`, `mm`, `cm` ou `in`; padrão `10mm`). `@page { size: … }` no CSS tem precedência. A resposta é a mesma de `GET /v1/files/{id}`, com `pages`.
+`options`: `format` (`A4`, `A5`, `Letter`, `Legal`), `landscape`, `printBackground` (padrão `true`), `scale` (0.1–2) e `margin` (`top`/`right`/`bottom`/`left` em `px`, `mm`, `cm` ou `in`; padrão `10mm`). `@page { size: … }` no CSS tem precedência. A resposta é a mesma de `GET /v1/files/{id}`, com `pages`.
 
 ### Templates
 

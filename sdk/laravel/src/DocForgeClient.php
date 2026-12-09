@@ -39,6 +39,15 @@ class DocForgeClient
         return $this->json('get', '/v1/files/'.rawurlencode($id));
     }
 
+    /**
+     * Baixa o conteúdo pela própria API (GET /v1/files/{id}/content, com a chave).
+     * Use quando a URL assinada aponta para um endereço que esta aplicação não alcança.
+     */
+    public function content(string $id): string
+    {
+        return $this->handle(fn () => $this->http('get')->get('/v1/files/'.rawurlencode($id).'/content'), raw: true)->body();
+    }
+
     /** Baixa o conteúdo pela URL assinada do arquivo (sem enviar a chave). */
     public function download(array $file): string
     {

@@ -180,7 +180,14 @@ async function registerOpenApi(app: FastifyInstance): Promise<void> {
               ? { description: descricao, type: 'null' }
               : url.endsWith('/preview')
                 ? { description: descricao, content: { 'text/html': { schema: { type: 'string' } } } }
-                : { description: descricao, type: 'object' };
+                : url.endsWith('/content')
+                  ? {
+                      description: 'Conteúdo do arquivo (PDF, PNG ou JPEG, conforme contentType)',
+                      content: Object.fromEntries(
+                        ['application/pdf', 'image/png', 'image/jpeg'].map((tipo) => [tipo, { schema: { type: 'string', format: 'binary' } }]),
+                      ),
+                    }
+                  : { description: descricao, type: 'object' };
         }
         for (const [status, descricao] of Object.entries(ERROS)) respostas[status] = { description: descricao, content: { 'application/problem+json': { schema: PROBLEMA } } };
         schema['response'] = respostas;

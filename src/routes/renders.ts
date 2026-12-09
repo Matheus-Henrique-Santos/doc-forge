@@ -24,7 +24,7 @@ const corpo = z.object({
   async: z.boolean().default(false),
   options: z
     .object({
-      format: z.enum(['A4', 'Letter', 'Legal']).default('A4'),
+      format: z.enum(['A4', 'A5', 'Letter', 'Legal']).default('A4'),
       landscape: z.boolean().default(false),
       printBackground: z.boolean().default(true),
       scale: z.number().min(0.1).max(2).default(1),

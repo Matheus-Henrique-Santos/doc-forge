@@ -3,7 +3,7 @@
  * (Node 20+, Bun, Deno, edge). Erros da API viram DocForgeError com o `code` do problem+json.
  */
 
-export type PageFormat = 'A4' | 'Letter' | 'Legal';
+export type PageFormat = 'A4' | 'A5' | 'Letter' | 'Legal';
 
 export interface RenderOptions {
   format?: PageFormat;
@@ -155,6 +155,14 @@ export class DocForge {
     return new Uint8Array(await resposta.arrayBuffer());
   }
 
+  /**
+   * Baixa o conteúdo pela própria API (GET /v1/files/{id}/content, com a chave).
+   * Use quando a URL assinada aponta para um endereço que este processo não alcança.
+   */
+  async content(id: string): Promise<Uint8Array> {
+    return (await this.send<Uint8Array>('GET', `/v1/files/${encodeURIComponent(id)}/content`, undefined, 'bytes')).body;
+  }
+
   /** Gera o PDF na hora (HTML ou template) e devolve o arquivo salvo. */
   render(request: RenderRequest): Promise<FileInfo> {
     return this.request('POST', '/v1/renders', { ...request, async: false });
@@ -242,12 +250,12 @@ export class DocForge {
       .deliveries;
   }
 
-  private async request<T>(method: string, path: string, body?: unknown, as: 'json' | 'text' = 'json'): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown, as: 'json' | 'text' | 'bytes' = 'json'): Promise<T> {
     return (await this.send<T>(method, path, body, as)).body;
   }
 
-  private async send<T>(method: string, path: string, body?: unknown, as: 'json' | 'text' = 'json'): Promise<{ body: T; status: number }> {
-    const headers: Record<string, string> = { authorization: `Bearer ${this.options.apiKey}`, accept: 'application/json' };
+  private async send<T>(method: string, path: string, body?: unknown, as: 'json' | 'text' | 'bytes' = 'json'): Promise<{ body: T; status: number }> {
+    const headers: Record<string, string> = { authorization: `Bearer ${this.options.apiKey}`, accept: as === 'bytes' ? '*/*' : 'application/json' };
     let payload: RequestInit['body'];
     if (body instanceof FormData) {
       payload = body;
@@ -289,7 +297,8 @@ export class DocForge {
       );
     }
     if (resposta.status === 204) return { body: undefined as T, status: 204 };
-    const resultado = as === 'text' ? await resposta.text() : await resposta.json();
+    const resultado =
+      as === 'bytes' ? new Uint8Array(await resposta.arrayBuffer()) : as === 'text' ? await resposta.text() : await resposta.json();
     return { body: resultado as T, status: resposta.status };
   }
 }

@@ -127,6 +127,18 @@ describe('DocForge', () => {
     expect(chamadas[1]).toMatchObject({ method: 'DELETE', url: 'http://localhost:8100/v1/webhooks/w%2F1' });
   });
 
+  it('content baixa pela API com a chave; 404 vira DocForgeError', async () => {
+    const { impl, chamadas } = fakeFetch([
+      { status: 200, type: 'application/pdf', body: '%PDF-1.7' },
+      { status: 404, body: { code: 'file_not_found', detail: 'Arquivo não encontrado.' } },
+    ]);
+    const df = new DocForge({ apiKey: 'k', fetch: impl });
+    expect(new TextDecoder().decode(await df.content('f/1'))).toBe('%PDF-1.7');
+    expect(chamadas[0]).toMatchObject({ method: 'GET', url: 'http://localhost:8100/v1/files/f%2F1/content' });
+    expect(chamadas[0]!.headers.authorization).toBe('Bearer k');
+    await expect(df.content('f2')).rejects.toMatchObject({ status: 404, code: 'file_not_found' });
+  });
+
   it('download usa a URL assinada sem a chave de API', async () => {
     const { impl, chamadas } = fakeFetch([{ status: 200, type: 'application/pdf', body: '%PDF-1.4' }]);
     const bytes = await new DocForge({ apiKey: 'k', fetch: impl }).download(arquivo);

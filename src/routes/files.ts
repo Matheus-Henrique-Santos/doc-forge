@@ -37,5 +37,31 @@ export function filesRoutes(deps: Deps): FastifyPluginAsync {
         return presentFile(deps, linha);
       },
     );
+
+    // Download pela própria API (com a chave), para quem não alcança o endpoint
+    // público do armazenamento — ex.: outro container na mesma rede Docker.
+    app.get(
+      '/v1/files/:id/content',
+      {
+        preHandler: requireScope('files:read'),
+        schema: {
+          description: 'Baixa o conteúdo do arquivo pela API (alternativa à downloadUrl assinada).',
+          params: z.object({ id: z.uuid() }),
+        },
+      },
+      async (request, reply) => {
+        const linha = await findFile(db, request.client.id, request.params.id);
+        if (!linha) throw new ProblemError(404, 'file_not_found', 'Arquivo não encontrado.');
+        const conteudo = await deps.storage.get(linha.storage_key);
+        return reply
+          .header('content-type', linha.content_type)
+          .header('content-length', conteudo.length)
+          .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(linha.filename)}`)
+          .header('x-content-type-options', 'nosniff')
+          .header('cache-control', 'private, no-store')
+          .header('etag', `"${linha.sha256}"`)
+          .send(conteudo);
+      },
+    );
   };
 }

@@ -69,6 +69,7 @@ describe('app sem dependências reais', () => {
     for (const rota of [
       '/v1/files',
       '/v1/files/{id}',
+      '/v1/files/{id}/content',
       '/v1/renders',
       '/v1/jobs/{id}',
       '/v1/templates/{name}',
@@ -90,6 +91,7 @@ describe('app sem dependências reais', () => {
     const previa = spec.paths['/v1/templates/{name}/preview'].post.responses['200'].content;
     expect(previa).toEqual({ 'text/html': { schema: { type: 'string' } } });
     expect(spec.paths['/v1/pdf/merge'].post.responses['404'].content).toHaveProperty(['application/problem+json']);
+    expect(spec.paths['/v1/files/{id}/content'].get.responses['200'].content['application/pdf']).toEqual({ schema: { type: 'string', format: 'binary' } });
 
     const docs = await app.inject({ method: 'GET', url: '/docs/' });
     expect(docs.statusCode).toBe(200);

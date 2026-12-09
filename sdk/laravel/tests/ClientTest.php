@@ -146,6 +146,25 @@ class ClientTest extends TestCase
         Http::assertSent(fn (Request $r) => ! $r->hasHeader('Authorization'));
     }
 
+    public function test_content_baixa_pela_api_com_a_chave(): void
+    {
+        Http::fake([
+            'doc-forge.test/v1/files/f1/content' => Http::response('%PDF-1.7', 200, ['Content-Type' => 'application/pdf']),
+            'doc-forge.test/v1/files/f2/content' => Http::response(['code' => 'file_not_found', 'detail' => 'Arquivo não encontrado.'], 404),
+        ]);
+
+        $this->assertSame('%PDF-1.7', $this->cliente()->content('f1'));
+        Http::assertSent(fn (Request $r) => $r->hasHeader('Authorization', 'Bearer df_teste'));
+
+        try {
+            $this->cliente()->content('f2');
+            $this->fail('esperava DocForgeException');
+        } catch (DocForgeException $e) {
+            $this->assertSame(404, $e->status);
+            $this->assertSame('file_not_found', $e->errorCode);
+        }
+    }
+
     public function test_sem_chave_configurada_falha_com_mensagem_clara(): void
     {
         $this->app['config']->set('doc-forge.key', '');

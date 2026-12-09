@@ -3,7 +3,7 @@ import { PDFDocument } from 'pdf-lib';
 import { ProblemError } from '../problem.js';
 
 export interface RenderOptions {
-  format: 'A4' | 'Letter' | 'Legal';
+  format: 'A4' | 'A5' | 'Letter' | 'Legal';
   landscape: boolean;
   printBackground: boolean;
   scale: number;
