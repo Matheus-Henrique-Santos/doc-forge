@@ -2,3 +2,8 @@ node_modules/
 dist/
 .env
 coverage/
+
+# Configuração local de assistentes de código e notas de trabalho
+.claude/
+CLAUDE*.md
+AGENTS.md
