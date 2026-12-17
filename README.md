@@ -202,7 +202,7 @@ Pré-requisito: Docker Desktop (no Windows, com o backend WSL2) ou Docker Engine
 ```powershell
 git clone https://github.com/Matheus-Henrique-Santos/doc-forge.git
 cd doc-forge
-.\dev.ps1                  # sobe; também: -Acao Down | Reset | Logs | Status
+.\dev.ps1                  # sobe; também: -Acao Down | Reset | Logs | Status | Validate
 ```
 
 Se o PowerShell bloquear o script: `powershell -ExecutionPolicy Bypass -File .\dev.ps1`.
@@ -212,7 +212,7 @@ Se o PowerShell bloquear o script: `powershell -ExecutionPolicy Bypass -File .\d
 ```bash
 git clone https://github.com/Matheus-Henrique-Santos/doc-forge.git ~/doc-forge
 cd ~/doc-forge
-./dev.sh                   # sobe; também: down | reset | logs | status
+./dev.sh                   # sobe; também: down | reset | logs | status | validate
 ```
 
 O script confere o Docker, cria o `.env`, checa se as portas estão livres, sobe a stack e espera o healthcheck.
@@ -233,6 +233,27 @@ npx playwright install --with-deps --only-shell chromium
 npm run typecheck
 npm test
 ```
+
+### Validar no seu PC
+
+Um comando sobe a stack (se ainda não estiver no ar) e percorre a API como um cliente faria: envia e baixa arquivo, converte HTML em PDF, gera um recibo por template, junta, carimba e divide, transforma imagens em PDF, comprime e usa a fila.
+
+```bash
+./dev.sh validate          # WSL / Linux
+```
+
+```powershell
+.\dev.ps1 Validate         # Windows (PowerShell 5.1 ou 7)
+```
+
+Precisa do **Node.js 20+** (Windows: `winget install OpenJS.NodeJS.LTS`; WSL: `nvm install --lts`), sem instalar pacote nenhum. Cada fluxo sai com ✓ ou ✗ e o motivo, e no fim vem o resumo:
+
+```text
+Validação: 8/8 fluxos ok
+Relatório: validacao/2026-12-17_2105/relatorio.md
+```
+
+A pasta `validacao/<data>/` (fora do Git) guarda `relatorio.md`, `resultado.json` e os PDFs gerados (`orcamento-42.pdf`, `recibo-8.pdf`, `pacote-carimbado.pdf`…), para abrir e conferir. O código de saída é diferente de 0 se algum fluxo falhar. O CI roda os dois scripts a cada mudança.
 
 ## Roadmap
 

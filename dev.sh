@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sobe o doc-forge localmente (Linux/WSL). Uso: ./dev.sh [up|down|reset|logs|status]
+# Sobe o doc-forge localmente (Linux/WSL). Uso: ./dev.sh [up|down|reset|logs|status|validate]
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -48,21 +48,36 @@ avisar_mnt_c() {
   fi
 }
 
+subir() {
+  checar_docker
+  ler_env
+  avisar_mnt_c
+  checar_portas
+  echo "Subindo a stack (o primeiro build baixa as dependências do Node; pode levar alguns minutos)..."
+  docker compose up -d --build --wait
+  echo
+  echo "doc-forge no ar:"
+  echo "  Saúde:     http://localhost:${APP_PORT}/health"
+  echo "  API docs:  http://localhost:${APP_PORT}/docs  (Swagger UI; Authorize com a chave dev)"
+  echo "  Arquivos:  http://localhost:${S3_CONSOLE_PORT}  (console do RustFS; usuário/senha: S3_ACCESS_KEY/S3_SECRET_KEY do .env)"
+  echo "  Chave dev: df_dev_matheus_123  (cliente \"Matheus\", todos os escopos; só em desenvolvimento)"
+  echo "  Exemplo:   curl -s http://localhost:${APP_PORT}/v1/files -H 'Authorization: Bearer df_dev_matheus_123' -F file=@documento.pdf"
+}
+
+# Confere a API de ponta a ponta (validate/validate.mjs); sobe a stack antes, se preciso.
+validar() {
+  command -v node >/dev/null 2>&1 || falha "Node.js não encontrado (a validação usa Node 20+). Instale com 'nvm install --lts'."
+  ler_env
+  curl -fsS "http://localhost:${APP_PORT}/health" >/dev/null 2>&1 || subir
+  node validate/validate.mjs --base-url "http://localhost:${APP_PORT}"
+}
+
 case "$acao" in
   up)
-    checar_docker
-    ler_env
-    avisar_mnt_c
-    checar_portas
-    echo "Subindo a stack (o primeiro build baixa as dependências do Node; pode levar alguns minutos)..."
-    docker compose up -d --build --wait
-    echo
-    echo "doc-forge no ar:"
-    echo "  Saúde:     http://localhost:${APP_PORT}/health"
-    echo "  API docs:  http://localhost:${APP_PORT}/docs  (Swagger UI; Authorize com a chave dev)"
-    echo "  Arquivos:  http://localhost:${S3_CONSOLE_PORT}  (console do RustFS; usuário/senha: S3_ACCESS_KEY/S3_SECRET_KEY do .env)"
-    echo "  Chave dev: df_dev_matheus_123  (cliente \"Matheus\", todos os escopos; só em desenvolvimento)"
-    echo "  Exemplo:   curl -s http://localhost:${APP_PORT}/v1/files -H 'Authorization: Bearer df_dev_matheus_123' -F file=@documento.pdf"
+    subir
+    ;;
+  validate)
+    validar
     ;;
   down)
     checar_docker
@@ -92,6 +107,6 @@ case "$acao" in
     fi
     ;;
   *)
-    falha "ação desconhecida: $acao (use up, down, reset, logs ou status)"
+    falha "ação desconhecida: $acao (use up, down, reset, logs, status ou validate)"
     ;;
 esac
