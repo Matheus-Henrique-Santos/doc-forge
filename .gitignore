@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .env
+/validacao/
 coverage/
 
 # Configuração local de assistentes de código e notas de trabalho
