@@ -167,6 +167,23 @@ describe('ferramentas de PDF', () => {
     }
   });
 
+  it('formulários que citam uns aos outros não prendem a API', async () => {
+    const original = await PDFDocument.create();
+    const ctx = original.context;
+    const nomes = Array.from({ length: 400 }, (_, i) => `F${i}`);
+    const conteudo = nomes.map((n) => `/${n} Do`).join(' ');
+    const refs = nomes.map(() => ctx.nextRef());
+    const recursos = ctx.register(ctx.obj({ XObject: Object.fromEntries(nomes.map((n, i) => [n, refs[i]!])) }));
+    refs.forEach((ref) => ctx.assign(ref, ctx.flateStream(conteudo, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 9, 9], Resources: recursos })));
+    const { node } = original.addPage([100, 100]);
+    node.set(PDFName.of('Resources'), recursos);
+    node.set(PDFName.of('Contents'), ctx.register(ctx.flateStream(conteudo)));
+    const doc = await PDFDocument.load(await original.save());
+    const inicio = performance.now();
+    expect(await splitPdf(doc, Array(50).fill('1'))).toHaveLength(50);
+    expect(performance.now() - inicio).toBeLessThan(10_000);
+  }, 60_000);
+
   it('anotações malformadas em página fora da faixa não impedem a divisão', async () => {
     const original = await PDFDocument.create();
     original.addPage([100, 100]);

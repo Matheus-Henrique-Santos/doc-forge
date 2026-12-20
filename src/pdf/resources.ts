@@ -2,11 +2,13 @@ import { inflateSync } from 'node:zlib';
 import { PDFArray, PDFDict, type PDFDocument, PDFName, PDFRawStream } from 'pdf-lib';
 
 /**
- * Conteúdo lido por pedido (a leitura roda na thread principal) e nomes distintos por fluxo. O que passar disso fica
- * com todos os recursos, para um arquivo hostil não prender a API.
+ * Conteúdo lido por pedido, nomes distintos por fluxo e nomes procurados por pedido (formulários que citam uns aos
+ * outros multiplicam as buscas). Tudo roda na thread principal: o que passar disso fica com todos os recursos, para um
+ * arquivo hostil não prender a API.
  */
 const MAX_LIDO = 20 * 1024 * 1024;
 const MAX_NOMES = 10_000;
+const MAX_BUSCAS = 200_000;
 
 const RECURSOS = PDFName.of('Resources');
 /** Os tipos de recurso que carregam conteúdo visível: imagens e formulários, e padrões de preenchimento. */
@@ -21,6 +23,7 @@ const CATEGORIAS = [PDFName.of('XObject'), PDFName.of('Pattern')];
 export function criarEnxugador(doc: PDFDocument): (indices: number[]) => () => void {
   const lidos = new Map<PDFRawStream, Set<PDFName> | null>();
   let saldo = MAX_LIDO;
+  let buscas = MAX_BUSCAS;
 
   /** Todo nome citado no conteúdo, seja qual for o operador: sobrar nome só mantém um recurso a mais. */
   const ler = (fluxo: PDFRawStream): Set<PDFName> | null => {
@@ -50,7 +53,9 @@ export function criarEnxugador(doc: PDFDocument): (indices: number[]) => () => v
 
   const nomesCitados = (fluxo: PDFRawStream) => {
     if (!lidos.has(fluxo)) lidos.set(fluxo, ler(fluxo));
-    return lidos.get(fluxo)!;
+    const nomes = lidos.get(fluxo)!;
+    buscas -= (nomes?.size ?? 0) + 1;
+    return buscas > 0 ? nomes : null;
   };
 
   return (indices) => enxugarPaginas(doc, indices, nomesCitados);
