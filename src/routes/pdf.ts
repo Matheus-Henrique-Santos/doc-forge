@@ -168,14 +168,25 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
         },
       },
       async (request, reply) => {
-        const imagens: ImageInput[] = [];
+        // Como no merge: tudo vai para a memória, então a soma é conferida antes de baixar.
+        const linhas: Array<{ linha: FileRow; type: ImageInput['type'] }> = [];
         for (const id of request.body.files) {
           const linha = await linhaDoCliente(request.client.id, id);
           if (linha.content_type !== 'image/png' && linha.content_type !== 'image/jpeg') {
             throw new ProblemError(422, 'not_an_image', `O arquivo ${id} é ${linha.content_type}, não PNG/JPEG.`, { fileId: id });
           }
-          imagens.push({ bytes: await storage.get(linha.storage_key), type: linha.content_type, label: `O arquivo ${id}` });
+          linhas.push({ linha, type: linha.content_type });
         }
+        const total = linhas.reduce((soma, l) => soma + Number(l.linha.size_bytes), 0);
+        const maximo = deps.config.MERGE_MAX_TOTAL_MB * 1024 * 1024;
+        if (total > maximo) {
+          throw new ProblemError(413, 'images_too_large', `As imagens somam ${(total / 1048576).toFixed(1)} MB; o limite por pedido é ${deps.config.MERGE_MAX_TOTAL_MB} MB.`, {
+            totalBytes: total,
+            maxBytes: maximo,
+          });
+        }
+        const imagens: ImageInput[] = [];
+        for (const { linha, type } of linhas) imagens.push({ bytes: await storage.get(linha.storage_key), type, label: `O arquivo ${linha.id}` });
         const { pdf, pages } = await imagesToPdf(imagens, { pageSize: request.body.pageSize, margin: request.body.margin });
         const salvo = await saveFile(deps, request.client.id, pdf, 'application/pdf', nomePdf(request.body.filename, 'imagens.pdf'), {
           source: 'transform',
