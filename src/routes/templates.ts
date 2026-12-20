@@ -70,7 +70,7 @@ export function templatesRoutes(deps: Deps): FastifyPluginAsync {
         preHandler: requireScope('templates:read'),
         schema: {
           params: z.object({ name: templateName }),
-          body: z.object({ data: dados.optional(), version: z.number().int().min(1).optional() }).strict().default({}),
+          body: z.object({ data: dados.optional(), version: z.number().int().min(1).max(1_000_000).optional() }).strict().default({}),
         },
       },
       async (request, reply) => {

@@ -127,6 +127,42 @@ describe('saúde e autenticação', () => {
   });
 });
 
+describe('resistência', () => {
+  it('conexões encerradas pelo banco não derrubam o processo', async () => {
+    const outro = createPool(config.DATABASE_URL);
+    const erros: unknown[] = [];
+    const ouvir = (e: unknown) => erros.push(e);
+    process.on('uncaughtException', ouvir);
+    try {
+      const emUso = await outro.connect();
+      await outro.query('SELECT 1'); // segunda conexão, que volta ociosa ao pool
+      await db.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND datname = current_database()");
+      await new Promise((r) => setTimeout(r, 300));
+      await expect(emUso.query('SELECT 1')).rejects.toThrow();
+      emUso.release(true);
+      expect((await outro.query('SELECT 1 AS ok')).rows[0].ok).toBe(1);
+      expect((await app.inject({ method: 'GET', url: '/health' })).statusCode).toBe(200);
+      expect(erros).toEqual([]);
+    } finally {
+      process.off('uncaughtException', ouvir);
+      await outro.end();
+    }
+  });
+
+  it('texto que o PostgreSQL não guarda → 400', async () => {
+    for (const payload of ['{"html":"a\\u0000b","async":true}', '{"html":"a\\ud800b","async":true}']) {
+      const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: { ...auth(DEV_KEY), 'content-type': 'application/json' }, payload });
+      expect(r.statusCode, payload).toBe(400);
+      expect(r.json().code).toBe('invalid_request');
+    }
+    const fundo = `{"html":"a","x":${'['.repeat(200_000)}${']'.repeat(200_000)}}`;
+    const aninhado = await app.inject({ method: 'POST', url: '/v1/renders', headers: { ...auth(DEV_KEY), 'content-type': 'application/json' }, payload: fundo });
+    expect(aninhado.statusCode).toBe(400);
+    const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth(DEV_KEY), payload: { template: 'recibo', version: 3_000_000_000 } });
+    expect(r.statusCode).toBe(400);
+  });
+});
+
 describe('arquivos', () => {
   it('upload → metadados → URL assinada baixa o mesmo conteúdo', async () => {
     const r = await upload(DEV_KEY, PDF, 'Orçamento 42.pdf');
@@ -694,6 +730,35 @@ describe('webhooks', () => {
     expect((await req(vizinho, 'DELETE', `/v1/webhooks/${id}`)).statusCode).toBe(404);
     expect((await req(vizinho, 'POST', '/v1/webhooks', { url: 'ftp://x.test/a' })).statusCode).toBe(400);
   });
+
+  it('webhook removido com muitas entregas pendentes não para as dos outros clientes', async () => {
+    respostaStatus = 204;
+    await db.query("UPDATE webhook_deliveries SET status = 'failed' WHERE status = 'pending'");
+    const { key: a } = await createClient(db, 'Destino fora do ar', ['renders:write']);
+    const { key: b } = await createClient(db, 'Destino saudável', ['renders:write']);
+    const deA = (await req(a, 'POST', '/v1/webhooks', { url: `${base}/hooks/a` })).json().id;
+    const deB = (await req(b, 'POST', '/v1/webhooks', { url: `${base}/hooks/b` })).json().id;
+    const pendentes = (id: string, quantas: number, idade: string) =>
+      db.query(
+        `INSERT INTO webhook_deliveries (webhook_id, event, payload, next_attempt_at)
+         SELECT $1, 'render.completed', '{}', now() - $3::interval FROM generate_series(1, $2)`,
+        [id, quantas, idade],
+      );
+    await pendentes(deA, 25, '1 hour');
+    await pendentes(deB, 1, '1 minute');
+    // Desativado por fora da rota (como nas versões antigas): a seleção precisa ignorar sozinha.
+    await db.query('UPDATE webhooks SET active = false WHERE id = $1', [deA]);
+    const antes = recebidos.length;
+    expect(await deliverDue(deps, 20)).toBe(1);
+    expect(recebidos).toHaveLength(antes + 1);
+    // Pela rota, o que faltava entregar termina como falha, com o motivo.
+    expect((await req(a, 'DELETE', `/v1/webhooks/${deA}`)).statusCode).toBe(204);
+    const { deliveries } = (await req(a, 'GET', `/v1/webhooks/${deA}/deliveries`)).json();
+    expect(deliveries).toHaveLength(25);
+    expect(deliveries[0]).toMatchObject({ status: 'failed', lastError: 'webhook removido', nextAttemptAt: null });
+    await req(b, 'DELETE', `/v1/webhooks/${deB}`);
+  });
+
   it('render travado não segura os webhooks: laços separados no worker', async () => {
     while (await runOnce(deps, 60_000));
     respostaStatus = 204;
@@ -797,6 +862,18 @@ describe('cota por cliente', () => {
       expect(r.json()).toMatchObject({ code: 'merge_too_large', maxBytes: 1024 * 1024 });
       expect(r.json().totalBytes).toBeGreaterThan(1_200_000);
       expect((await db.query('SELECT count(*)::int AS n FROM files')).rows[0].n).toBe(antes);
+    } finally {
+      await pequeno.close();
+    }
+  });
+
+  it('imagens acima do total por pedido → 413 images_too_large', async () => {
+    const pequeno = await buildApp({ ...deps, config: { ...config, MERGE_MAX_TOTAL_MB: 1 } });
+    try {
+      const foto = (await upload(DEV_KEY, pngRuidoso(500, 400), 'foto.png')).json().id; // ~600 KB de ruído
+      const r = await pequeno.inject({ method: 'POST', url: '/v1/images/to-pdf', headers: auth(DEV_KEY), payload: { files: [foto, foto] } });
+      expect(r.statusCode).toBe(413);
+      expect(r.json().code).toBe('images_too_large');
     } finally {
       await pequeno.close();
     }

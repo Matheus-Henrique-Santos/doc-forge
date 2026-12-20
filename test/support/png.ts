@@ -9,12 +9,22 @@ function bloco(tipo: string, dados: Buffer): Buffer {
   return Buffer.concat([tamanho, corpo, crc]);
 }
 
-/** PNG RGB válido de largura × altura com ruído determinístico (comprime mal, como uma foto). */
-export function pngRuidoso(largura: number, altura: number, semente = 1): Buffer {
+/** PNG RGB com o tamanho declarado e o fluxo comprimido dados, que podem não combinar. */
+export function png(largura: number, altura: number, dados: Buffer): Buffer {
   const cabecalho = Buffer.alloc(13);
   cabecalho.writeUInt32BE(largura, 0);
   cabecalho.writeUInt32BE(altura, 4);
   cabecalho.set([8, 2, 0, 0, 0], 8); // 8 bits, RGB, sem entrelaçamento
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    bloco('IHDR', cabecalho),
+    bloco('IDAT', dados),
+    bloco('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+/** PNG RGB válido de largura × altura com ruído determinístico (comprime mal, como uma foto). */
+export function pngRuidoso(largura: number, altura: number, semente = 1): Buffer {
   const linhas = Buffer.alloc((largura * 3 + 1) * altura);
   let s = semente;
   for (let y = 0; y < altura; y++) {
@@ -25,10 +35,5 @@ export function pngRuidoso(largura: number, altura: number, semente = 1): Buffer
       linhas[inicio + i] = s >>> 24;
     }
   }
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    bloco('IHDR', cabecalho),
-    bloco('IDAT', deflateSync(linhas)),
-    bloco('IEND', Buffer.alloc(0)),
-  ]);
+  return png(largura, altura, deflateSync(linhas));
 }

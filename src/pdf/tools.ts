@@ -1,5 +1,6 @@
-import { degrees, PDFDocument, rgb, StandardFonts } from 'pdf-lib';
+import { degrees, PDFArray, PDFDict, PDFDocument, PDFName, PDFNull, type PDFObject, PDFPageLeaf, PDFRef, rgb, StandardFonts } from 'pdf-lib';
 import { ProblemError } from '../problem.js';
+import { criarEnxugador } from './resources.js';
 
 export const MAX_TOTAL_PAGES = 500;
 
@@ -54,13 +55,61 @@ export function parseRange(faixa: string, total: number): number[] {
   return Array.from({ length: fim - inicio + 1 }, (_, i) => inicio - 1 + i);
 }
 
+/**
+ * Troca por null, até a cópia terminar, o que as páginas pedidas alcançam e não lhes pertence: as outras páginas,
+ * as anotações delas e os campos de formulário que só existem nelas. O copyPages segue toda referência da página
+ * copiada: um link de sumário, ou um formulário que continua em outra página, levaria para dentro do arquivo novo
+ * um conteúdo invisível que o cliente pediu para separar.
+ */
+function esconderPaginasFora(doc: PDFDocument, pedidas: Set<number>): () => void {
+  const paginas = doc.getPages();
+  const anotacoes = (indice: number) => {
+    const lista = paginas[indice]!.node.lookup(PDFName.of('Annots')); // arquivo malformado: pode não ser uma lista
+    return lista instanceof PDFArray ? lista.asArray() : [];
+  };
+  const manter = new Set<PDFObject>([...pedidas].flatMap((i) => [paginas[i]!.ref, ...anotacoes(i)]));
+  const esconder = new Set<PDFObject>();
+  for (const i of paginas.keys()) {
+    if (!pedidas.has(i)) [paginas[i]!.ref, ...anotacoes(i)].forEach((o) => esconder.add(o));
+  }
+  // Campos: ficam os ancestrais das anotações mantidas; os outros filhos deles guardam valores de outras páginas.
+  const ancestrais = new Set<PDFDict>();
+  for (const anotacao of [...manter]) {
+    let no = doc.context.lookup(anotacao);
+    while (no instanceof PDFDict && !(no instanceof PDFPageLeaf)) {
+      const pai = no.get(PDFName.of('Parent'));
+      no = pai && doc.context.lookup(pai);
+      if (!pai || !(no instanceof PDFDict) || ancestrais.has(no)) break;
+      manter.add(pai);
+      ancestrais.add(no);
+    }
+  }
+  for (const campo of ancestrais) {
+    const filhos = campo.lookup(PDFName.of('Kids'));
+    if (filhos instanceof PDFArray) filhos.asArray().forEach((f) => esconder.add(f));
+  }
+  const originais = new Map<PDFRef, PDFObject>();
+  for (const ref of esconder) {
+    const objeto = ref instanceof PDFRef && !manter.has(ref) ? doc.context.lookup(ref) : undefined;
+    if (objeto) originais.set(ref as PDFRef, objeto);
+  }
+  for (const ref of originais.keys()) doc.context.assign(ref, PDFNull);
+  return () => originais.forEach((objeto, ref) => doc.context.assign(ref, objeto));
+}
+
 export async function splitPdf(doc: PDFDocument, faixas: string[]): Promise<Array<{ range: string; pdf: Buffer; pages: number }>> {
   const indices = faixas.map((f) => parseRange(f, doc.getPageCount()));
   conferirTotal(indices.reduce((soma, i) => soma + i.length, 0));
   const partes = [];
+  const enxugar = criarEnxugador(doc);
   for (const [n, lista] of indices.entries()) {
     const saida = await PDFDocument.create();
-    (await saida.copyPages(doc, lista)).forEach((p) => saida.addPage(p));
+    const devolver = [esconderPaginasFora(doc, new Set(lista)), enxugar(lista)];
+    try {
+      (await saida.copyPages(doc, lista)).forEach((p) => saida.addPage(p));
+    } finally {
+      devolver.forEach((desfazer) => desfazer());
+    }
     partes.push({ range: faixas[n]!.trim(), pdf: Buffer.from(await saida.save()), pages: lista.length });
   }
   return partes;

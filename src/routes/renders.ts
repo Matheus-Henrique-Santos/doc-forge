@@ -18,7 +18,7 @@ const medida = z.string().regex(/^\d{1,3}(\.\d{1,2})?(px|mm|cm|in)$/, 'use um n√
 const corpo = z.object({
   html: z.string().min(1, 'informe o HTML').optional(),
   template: templateName.optional(),
-  version: z.number().int().min(1).optional(),
+  version: z.number().int().min(1).max(1_000_000).optional(),
   data: z.record(z.string(), z.unknown()).optional(),
   filename: z.string().max(200).optional(),
   async: z.boolean().default(false),

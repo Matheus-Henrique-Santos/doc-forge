@@ -43,7 +43,7 @@ const esquema = z.object({
   RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(0).max(100_000).default(600),
   /** Rajada máxima (fichas do balde); 0 = igual ao limite por minuto. */
   RATE_LIMIT_BURST: z.coerce.number().int().min(0).max(100_000).default(0),
-  /** Soma máxima dos arquivos de entrada de um POST /v1/pdf/merge. */
+  /** Soma máxima dos arquivos de entrada de um POST /v1/pdf/merge ou /v1/images/to-pdf. */
   MERGE_MAX_TOTAL_MB: z.coerce.number().int().min(1).max(1000).default(100),
 });
 

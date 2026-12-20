@@ -54,8 +54,9 @@ export function createGhostscriptCompressor(opcoes: CompressorOptions): PdfCompr
         throw new ProblemError(503, 'compressor_busy', 'Muitos PDFs sendo comprimidos agora. Tente de novo em instantes.', { retryAfterSeconds: 5 });
       }
       emUso++;
-      const pasta = await mkdtemp(join(tmpdir(), 'docforge-gs-'));
+      let pasta: string | null = null;
       try {
+        pasta = await mkdtemp(join(tmpdir(), 'docforge-gs-'));
         const entrada = join(pasta, 'entrada.pdf');
         const saida = join(pasta, 'saida.pdf');
         await writeFile(entrada, pdf);
@@ -82,7 +83,7 @@ export function createGhostscriptCompressor(opcoes: CompressorOptions): PdfCompr
         return { pdf: resultado, compressed: true, bytesBefore: pdf.length, bytesAfter: resultado.length };
       } finally {
         emUso--;
-        await rm(pasta, { recursive: true, force: true });
+        if (pasta) await rm(pasta, { recursive: true, force: true });
       }
     },
   };

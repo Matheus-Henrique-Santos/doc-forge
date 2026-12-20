@@ -5,7 +5,7 @@ import { authenticate, requireScope } from '../auth.js';
 import type { Deps } from '../app.js';
 import { ProblemError } from '../problem.js';
 import { assertPublicHost } from '../netguard.js';
-import { generateSecret, WEBHOOK_EVENTS, webhooksAllowPrivate } from '../webhooks.js';
+import { deactivateWebhook, generateSecret, WEBHOOK_EVENTS, webhooksAllowPrivate } from '../webhooks.js';
 
 interface WebhookRow {
   id: string;
@@ -72,7 +72,7 @@ export function webhooksRoutes(deps: Deps): FastifyPluginAsync {
 
     app.delete('/v1/webhooks/:id', { ...escopo, schema: { params } }, async (request, reply) => {
       await doCliente(request.client.id, request.params.id);
-      await db.query('UPDATE webhooks SET active = false WHERE id = $1', [request.params.id]);
+      await deactivateWebhook(db, request.params.id);
       return reply.code(204).send();
     });
 

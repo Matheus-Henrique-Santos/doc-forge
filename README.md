@@ -123,7 +123,7 @@ curl -s http://localhost:8100/v1/renders \
 
 As operações de PDF trabalham sobre arquivos já guardados (upload, render ou outra operação) e geram arquivos novos (`source: "transform"`); o original nunca muda. Limite de 500 páginas no resultado. Códigos: `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` (carimbo com emoji) e `too_many_pages` (422).
 
-Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. Códigos: `not_an_image` e `invalid_image` (422).
+Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. A orientação EXIF é respeitada, então a foto tirada em pé sai em pé. Limite de 40 milhões de pixels por PNG e 60 milhões por pedido (um A4 a 600 dpi tem 35). Códigos: `not_an_image`, `invalid_image` e `image_too_large` (422); `images_too_large` (413).
 
 Render assíncrono: erros de dados (template inexistente, variável faltando, HTML grande demais) voltam na hora, como no síncrono; o PDF é gerado por um worker no próprio processo, com a fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`, sem Redis). Erro de render (`too_many_pages`, `render_timeout`) termina o trabalho como `failed`; falha inesperada (inclusive `renderer_busy`) tenta até 3 vezes, esperando 10 s e depois 40 s entre as tentativas, e um trabalho preso por um processo que caiu volta para a fila quando a lease vence (`JOBS_LEASE_MS`, 2 min) — cada pega gera um token de lease e só o dono atual conclui, então um worker atrasado nunca sobrescreve o resultado. Se a lease vencer na 3ª tentativa (o processo cai sempre no mesmo documento), o trabalho termina `failed` com `lease_expired` e avisa por webhook. Consulte `GET /v1/jobs/{id}` ou receba um webhook.
 
@@ -161,7 +161,7 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 403 | `forbidden` | Chave sem o escopo da rota (`requiredScope`) | Pedir uma chave com o escopo |
 | 404 | `not_found`, `file_not_found`, `job_not_found`, `template_not_found`, `webhook_not_found` | Rota inexistente, recurso de outro cliente ou vencido pela retenção | Conferir o id |
 | 413 | `file_too_large`, `html_too_large`, `template_too_large`, `payload_too_large` | Passou do limite (upload `MAX_UPLOAD_MB`, HTML, template 512 KB, corpo JSON) | Reduzir o conteúdo |
-| 413 | `merge_too_large` | Arquivos de um `merge` somam mais que `MERGE_MAX_TOTAL_MB` (padrão 100) (`totalBytes`, `maxBytes`) | Juntar em partes ou comprimir antes |
+| 413 | `merge_too_large`, `images_too_large` | Arquivos de um `merge` ou de um `images/to-pdf` somam mais que `MERGE_MAX_TOTAL_MB` (padrão 100) (`totalBytes`, `maxBytes`) | Juntar em partes ou comprimir antes |
 | 415 | `unsupported_file_type` | Conteúdo não é PDF/PNG/JPEG (conferido pelos bytes, não pelo nome) | Enviar um tipo aceito |
 | 415 | `unsupported_media_type` | Upload sem multipart ou corpo que não é `application/json` | Ajustar o `Content-Type` |
 | 422 | `too_many_pages`, `render_timeout` | Documento acima do limite de páginas ou do tempo de render | Dividir o documento ou simplificar o HTML |
@@ -169,6 +169,8 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 422 | `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` | Operação de PDF sobre arquivo errado, protegido, intervalo fora das páginas, carimbo com emoji | Ajustar o arquivo ou os parâmetros |
 | 422 | `not_an_image`, `invalid_image` | Imagens → PDF com arquivo que não é imagem ou está corrompido | Enviar PNG/JPEG válido |
 | 422 | `compress_failed`, `compress_timeout` | Ghostscript não conseguiu ou passou de `COMPRESS_TIMEOUT_MS` | Usar o original |
+| 422 | `image_too_large` | PNG acima de 40 milhões de pixels, ou PNGs do pedido acima de 60 milhões (`maxPixels`) | Reduzir a resolução, enviar em JPEG ou dividir o pedido |
+| 422 | `invalid_margins` | As margens não deixam espaço para o conteúdo | Diminuir as margens |
 | 422 | `webhook_url_not_allowed`, `insecure_webhook_url` | Webhook para rede privada ou sem `https` em produção | Usar URL pública `https` |
 | 429 | `rate_limited` | Cliente passou da cota (`RATE_LIMIT_PER_MINUTE`, padrão 600/min); cabeçalho `Retry-After` e `retryAfterSeconds` | Esperar os segundos indicados |
 | 503 | `renderer_busy`, `compressor_busy` | Fila de render/compressão cheia (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |

@@ -7,7 +7,13 @@ export type Db = pg.Pool;
 const pastaMigrations = fileURLToPath(new URL('../migrations/', import.meta.url));
 
 export function createPool(url: string): Db {
-  return new pg.Pool({ connectionString: url, max: 10 });
+  const pool = new pg.Pool({ connectionString: url, max: 10 });
+  // Banco reiniciado ou conexão encerrada por ele: sem quem ouça o erro, o Node derruba o processo inteiro. O
+  // pool descarta a conexão sozinho e abre outra na próxima consulta; as em uso devolvem o erro a quem consulta.
+  const avisar = (erro: Error) => console.error(`banco: conexão perdida (${erro.message})`);
+  pool.on('error', avisar);
+  pool.on('connect', (cliente) => cliente.on('error', () => undefined));
+  return pool;
 }
 
 /** Aplica, em ordem e uma única vez, os arquivos migrations/NNN_*.sql. */
