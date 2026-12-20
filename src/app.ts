@@ -34,6 +34,16 @@ export interface Deps {
   rateLimiter?: RateLimiter;
 }
 
+/** Confere chaves e valores do JSON recebido; multipart (corpo ausente aqui) tem tratamento próprio. */
+function textosGravaveis(valor: unknown): boolean {
+  if (typeof valor === 'string') return !valor.includes('\0') && valor.isWellFormed();
+  if (Array.isArray(valor)) return valor.every(textosGravaveis);
+  if (valor !== null && typeof valor === 'object' && Object.getPrototypeOf(valor) === Object.prototype) {
+    return Object.entries(valor).every(([chave, item]) => textosGravaveis(chave) && textosGravaveis(item));
+  }
+  return true;
+}
+
 export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
   const deps: Deps = {
     ...depsEntrada,
@@ -51,6 +61,13 @@ export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } =
 
   await app.register(multipart, {
     limits: { fileSize: deps.config.MAX_UPLOAD_MB * 1024 * 1024, files: 1, fields: 5, parts: 6 },
+  });
+
+  // O PostgreSQL recusa U+0000 e, em jsonb, surrogate solto: sem isto o pedido viraria um 500.
+  app.addHook('preValidation', async (request) => {
+    if (!textosGravaveis(request.body)) {
+      throw new ProblemError(400, 'invalid_request', 'O corpo tem um texto com caractere nulo (\\u0000) ou Unicode incompleto.');
+    }
   });
 
   app.setNotFoundHandler((request, reply) =>

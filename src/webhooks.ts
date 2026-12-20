@@ -35,15 +35,28 @@ interface DeliveryRow {
   secret: string;
 }
 
+/**
+ * Desativa o webhook e encerra o que faltava entregar. O filtro de ativo fica na própria seleção do deliverDue:
+ * fora dela, as entregas de um webhook removido ocupariam o lote e parariam as de todos os clientes.
+ */
+export async function deactivateWebhook(db: Deps['db'], id: string): Promise<void> {
+  await db.query(
+    `WITH desativado AS (UPDATE webhooks SET active = false WHERE id = $1 RETURNING id)
+     UPDATE webhook_deliveries SET status = 'failed', last_error = 'webhook removido'
+      WHERE status = 'pending' AND webhook_id IN (SELECT id FROM desativado)`,
+    [id],
+  );
+}
+
 /** Pega até `limite` entregas vencidas (SKIP LOCKED: vários processos não enviam a mesma) e tenta cada uma. */
 export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20, agora: () => number = Date.now): Promise<number> {
   const { rows } = await deps.db.query<DeliveryRow>(
     `UPDATE webhook_deliveries d SET attempts = d.attempts + 1, next_attempt_at = now() + interval '5 minutes'
        FROM webhooks w
       WHERE d.webhook_id = w.id
-        AND w.active
-        AND d.id IN (SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= now()
-                      ORDER BY next_attempt_at FOR UPDATE SKIP LOCKED LIMIT $1)
+        AND d.id IN (SELECT p.id FROM webhook_deliveries p JOIN webhooks a ON a.id = p.webhook_id AND a.active
+                      WHERE p.status = 'pending' AND p.next_attempt_at <= now()
+                      ORDER BY p.next_attempt_at FOR UPDATE OF p SKIP LOCKED LIMIT $1)
       RETURNING d.id, d.event, d.payload, d.attempts, w.url, w.secret`,
     [limite],
   );
@@ -77,7 +90,7 @@ export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20,
       await deps.db.query(
         `UPDATE webhook_deliveries
             SET status = $2, last_status = $3, last_error = $4, next_attempt_at = now() + make_interval(secs => $5)
-          WHERE id = $1`,
+          WHERE id = $1 AND status = 'pending'`,
         [entrega.id, esgotou ? 'failed' : 'pending', status, erro ?? `HTTP ${status}`, backoffSeconds(entrega.attempts)],
       );
     }
