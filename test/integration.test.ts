@@ -155,6 +155,9 @@ describe('resistência', () => {
       expect(r.statusCode, payload).toBe(400);
       expect(r.json().code).toBe('invalid_request');
     }
+    const fundo = `{"html":"a","x":${'['.repeat(200_000)}${']'.repeat(200_000)}}`;
+    const aninhado = await app.inject({ method: 'POST', url: '/v1/renders', headers: { ...auth(DEV_KEY), 'content-type': 'application/json' }, payload: fundo });
+    expect(aninhado.statusCode).toBe(400);
     const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth(DEV_KEY), payload: { template: 'recibo', version: 3_000_000_000 } });
     expect(r.statusCode).toBe(400);
   });

@@ -102,6 +102,55 @@ describe('ferramentas de PDF', () => {
     expect(await texto(tudo!.pdf)).toContain('CONFIDENCIAL');
   });
 
+  it('recursos divididos por todas as páginas não levam as imagens das outras', async () => {
+    for (const onde of ['na página', 'herdado do documento', 'dentro de um formulário']) {
+      const original = await PDFDocument.create();
+      const ctx = original.context;
+      // Fluxo comum no lugar dos pixels: o que importa é quais objetos vão para o arquivo novo.
+      const imagem = (marca: string) =>
+        ctx.register(ctx.stream(marca, { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1, ColorSpace: 'DeviceGray', BitsPerComponent: 8 }));
+      const recursos = ctx.register(ctx.obj({ XObject: { I1: imagem('FOTO-UM'), I2: imagem('FOTO-DOIS') } }));
+      const formulario = (nome: string) =>
+        ctx.register(ctx.flateStream(`/${nome} Do`, { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 9, 9], Resources: recursos }));
+      const paginas = ['I1', 'I2', ''].map((nome) => {
+        const { node } = original.addPage([100, 100]);
+        const direto = onde !== 'dentro de um formulário';
+        if (nome) node.set(PDFName.of('Contents'), ctx.register(ctx.flateStream(direto ? `q 9 0 0 9 0 0 cm /${nome} Do Q` : '/F0 Do')));
+        node.delete(PDFName.of('Resources'));
+        if (onde === 'na página') node.set(PDFName.of('Resources'), recursos);
+        if (!direto && nome) node.set(PDFName.of('Resources'), ctx.obj({ XObject: { F0: formulario(nome) } }));
+        return node;
+      });
+      if (onde === 'herdado do documento') paginas[0]!.Parent()!.set(PDFName.of('Resources'), recursos);
+
+      const doc = await PDFDocument.load(await original.save());
+      const brutos = await Promise.all((await splitPdf(doc, ['1', '2', '3', '1-2'])).map((p) => conteudoBruto(p.pdf)));
+      const fotos = brutos.map((b) => [b.includes('FOTO-UM'), b.includes('FOTO-DOIS')]);
+      expect(fotos, onde).toEqual([[true, false], [false, true], [false, false], [true, true]]);
+    }
+  });
+
+  it('conteúdo com filtro que não lemos mantém os recursos, para a página não perder nada', async () => {
+    const original = await PDFDocument.create();
+    const ctx = original.context;
+    const foto = ctx.register(ctx.stream('FOTO-UM', { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1 }));
+    const { node } = original.addPage([100, 100]);
+    node.set(PDFName.of('Resources'), ctx.obj({ XObject: { I1: foto } }));
+    node.set(PDFName.of('Contents'), ctx.register(ctx.stream('2F493120446F>', { Filter: 'ASCIIHexDecode' })));
+    const [parte] = await splitPdf(await PDFDocument.load(await original.save()), ['1']);
+    const doc = await PDFDocument.load(parte!.pdf);
+    const objetos = doc.context.enumerateIndirectObjects().map(([, o]) => (o instanceof PDFRawStream ? Buffer.from(o.contents).toString('latin1') : ''));
+    expect(objetos).toContain('FOTO-UM');
+  });
+
+  it('anotações malformadas em página fora da faixa não impedem a divisão', async () => {
+    const original = await PDFDocument.create();
+    original.addPage([100, 100]);
+    original.addPage([100, 100]).node.set(PDFName.of('Annots'), original.context.obj({ Estranho: true }));
+    const doc = await PDFDocument.load(await original.save());
+    expect((await splitPdf(doc, ['1']))[0]!.pages).toBe(1);
+  });
+
   it('limita o total de páginas', async () => {
     const grande = await pdfCom(300);
     await expect(mergePdfs([grande, grande])).rejects.toMatchObject({ code: 'too_many_pages', extra: { pages: 600 } });

@@ -27,7 +27,7 @@ const MAX_LADO_PT = 14_400;
  * thread principal: 40 milhões cobrem um A4 digitalizado a 600 dpi. JPEG entra como está e não precisa de limite.
  */
 export const MAX_PNG_PIXELS = 40_000_000;
-export const MAX_PNG_PIXELS_TOTAL = 100_000_000;
+export const MAX_PNG_PIXELS_TOTAL = 60_000_000;
 
 export interface ImageInput {
   bytes: Buffer;

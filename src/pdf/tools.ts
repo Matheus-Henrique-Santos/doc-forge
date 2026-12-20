@@ -1,5 +1,6 @@
 import { degrees, PDFArray, PDFDict, PDFDocument, PDFName, PDFNull, type PDFObject, PDFPageLeaf, PDFRef, rgb, StandardFonts } from 'pdf-lib';
 import { ProblemError } from '../problem.js';
+import { enxugarRecursos } from './resources.js';
 
 export const MAX_TOTAL_PAGES = 500;
 
@@ -62,7 +63,10 @@ export function parseRange(faixa: string, total: number): number[] {
  */
 function esconderPaginasFora(doc: PDFDocument, pedidas: Set<number>): () => void {
   const paginas = doc.getPages();
-  const anotacoes = (indice: number) => paginas[indice]!.node.Annots()?.asArray() ?? [];
+  const anotacoes = (indice: number) => {
+    const lista = paginas[indice]!.node.lookup(PDFName.of('Annots')); // arquivo malformado: pode não ser uma lista
+    return lista instanceof PDFArray ? lista.asArray() : [];
+  };
   const manter = new Set<PDFObject>([...pedidas].flatMap((i) => [paginas[i]!.ref, ...anotacoes(i)]));
   const esconder = new Set<PDFObject>();
   for (const i of paginas.keys()) {
@@ -99,11 +103,11 @@ export async function splitPdf(doc: PDFDocument, faixas: string[]): Promise<Arra
   const partes = [];
   for (const [n, lista] of indices.entries()) {
     const saida = await PDFDocument.create();
-    const devolver = esconderPaginasFora(doc, new Set(lista));
+    const devolver = [esconderPaginasFora(doc, new Set(lista)), enxugarRecursos(doc, lista)];
     try {
       (await saida.copyPages(doc, lista)).forEach((p) => saida.addPage(p));
     } finally {
-      devolver();
+      devolver.forEach((desfazer) => desfazer());
     }
     partes.push({ range: faixas[n]!.trim(), pdf: Buffer.from(await saida.save()), pages: lista.length });
   }

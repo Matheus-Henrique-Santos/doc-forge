@@ -34,14 +34,26 @@ export interface Deps {
   rateLimiter?: RateLimiter;
 }
 
-/** Confere chaves e valores do JSON recebido; multipart (corpo ausente aqui) tem tratamento próprio. */
-function textosGravaveis(valor: unknown): boolean {
-  if (typeof valor === 'string') return !valor.includes('\0') && valor.isWellFormed();
-  if (Array.isArray(valor)) return valor.every(textosGravaveis);
-  if (valor !== null && typeof valor === 'object' && Object.getPrototypeOf(valor) === Object.prototype) {
-    return Object.entries(valor).every(([chave, item]) => textosGravaveis(chave) && textosGravaveis(item));
+/** Níveis de aninhamento aceitos no JSON: muito acima de qualquer uso, e longe de estourar a pilha adiante. */
+const MAX_PROFUNDIDADE = 100;
+
+/** Confere chaves e valores do JSON recebido, sem recursão; multipart (corpo ausente aqui) tem tratamento próprio. */
+function problemaNoCorpo(corpo: unknown): string | null {
+  const pendentes: Array<[valor: unknown, nivel: number]> = [[corpo, 0]];
+  for (let atual = pendentes.pop(); atual; atual = pendentes.pop()) {
+    const [valor, nivel] = atual;
+    if (typeof valor === 'string') {
+      if (valor.includes('\0') || !valor.isWellFormed()) return 'O corpo tem um texto com caractere nulo (\\u0000) ou Unicode incompleto.';
+    } else if (valor !== null && typeof valor === 'object' && !Buffer.isBuffer(valor)) {
+      if (nivel >= MAX_PROFUNDIDADE) return `O corpo tem mais de ${MAX_PROFUNDIDADE} níveis de aninhamento.`;
+      const lista = Array.isArray(valor);
+      for (const [chave, item] of Object.entries(valor)) {
+        if (!lista) pendentes.push([chave, nivel]);
+        pendentes.push([item, nivel + 1]);
+      }
+    }
   }
-  return true;
+  return null;
 }
 
 export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
@@ -65,9 +77,8 @@ export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } =
 
   // O PostgreSQL recusa U+0000 e, em jsonb, surrogate solto: sem isto o pedido viraria um 500.
   app.addHook('preValidation', async (request) => {
-    if (!textosGravaveis(request.body)) {
-      throw new ProblemError(400, 'invalid_request', 'O corpo tem um texto com caractere nulo (\\u0000) ou Unicode incompleto.');
-    }
+    const problema = problemaNoCorpo(request.body);
+    if (problema) throw new ProblemError(400, 'invalid_request', problema);
   });
 
   app.setNotFoundHandler((request, reply) =>
