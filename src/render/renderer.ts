@@ -30,6 +30,9 @@ export interface RendererLimits {
   launch?: () => Promise<Browser>;
 }
 
+/** Todo acesso passa por um proxy que não existe, inclusive loopback e os que o route() do Playwright não vê. */
+const SEM_REDE = ['--proxy-server=http://127.0.0.1:9', '--proxy-bypass-list=<-loopback>'];
+
 /** Semáforo simples com fila limitada: acima dela o pedido é recusado na hora. */
 class Semaforo {
   private emUso = 0;
@@ -64,7 +67,8 @@ class Semaforo {
 
 /**
  * Renderiza HTML em PDF com Chromium headless, isolado: JavaScript desligado e toda
- * requisição de rede abortada (o HTML precisa trazer CSS e imagens embutidos ou em data: URI).
+ * requisição de rede abortada (o HTML precisa trazer CSS e imagens embutidos ou em data: URI). O bloqueio tem três
+ * camadas porque o route() sozinho não vê tudo: um <link rel="prefetch"> passava por ele e chegava à rede interna.
  */
 export function createChromiumRenderer(limites: RendererLimits): PdfRenderer {
   let navegador: Promise<Browser> | null = null;
@@ -72,7 +76,7 @@ export function createChromiumRenderer(limites: RendererLimits): PdfRenderer {
 
   const obterNavegador = (): Promise<Browser> => {
     if (!navegador) {
-      navegador = (limites.launch ? limites.launch() : chromium.launch({ executablePath: limites.executablePath })).then((b) => {
+      navegador = (limites.launch ? limites.launch() : chromium.launch({ executablePath: limites.executablePath, args: SEM_REDE })).then((b) => {
         b.on('disconnected', () => {
           navegador = null;
         });
@@ -93,7 +97,7 @@ export function createChromiumRenderer(limites: RendererLimits): PdfRenderer {
       let contexto: BrowserContext;
       try {
         const browser = await obterNavegador();
-        contexto = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: 'block' });
+        contexto = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: 'block', offline: true });
       } catch (erro) {
         liberar();
         throw erro;
@@ -126,6 +130,9 @@ export function createChromiumRenderer(limites: RendererLimits): PdfRenderer {
       } catch (erro) {
         if (estourou) {
           throw new ProblemError(422, 'render_timeout', `A renderização passou de ${limites.timeoutMs / 1000} s.`);
+        }
+        if (/content area is empty|invalid print parameters/i.test((erro as Error).message)) {
+          throw new ProblemError(422, 'invalid_margins', 'As margens não deixam espaço para o conteúdo na página.');
         }
         throw erro;
       } finally {

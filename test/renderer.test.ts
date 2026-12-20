@@ -53,6 +53,20 @@ describe('renderizador Chromium', () => {
     expect(acessos).toBe(0);
   });
 
+  it('não busca prefetch nem dns-prefetch, que o Playwright não intercepta', async () => {
+    acessos = 0;
+    const rels = ['prefetch', 'prerender', 'preload', 'modulepreload', 'preconnect', 'dns-prefetch', 'icon', 'manifest'];
+    const html = rels.map((rel) => `<link rel="${rel}" as="fetch" href="${origem}/${rel}">`).join('') + '<p>texto</p>';
+    expect((await renderer.render(html, OPCOES)).pages).toBe(1);
+    await new Promise((r) => setTimeout(r, 400)); // o prefetch sai depois do load
+    expect(acessos).toBe(0);
+  });
+
+  it('margens maiores que a página → 422, não erro interno', async () => {
+    const margin = { top: '150mm', right: '10mm', bottom: '150mm', left: '10mm' };
+    await expect(renderer.render('<p>x</p>', { ...OPCOES, margin })).rejects.toMatchObject({ status: 422, code: 'invalid_margins' });
+  });
+
   it('não executa JavaScript', async () => {
     const html = `<p>ok</p><script>for (let i = 0; i < 80; i++) document.write('<div style="break-after: page">p</div>')</script>`;
     const { pages } = await renderer.render(html, OPCOES);
