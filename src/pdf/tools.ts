@@ -1,6 +1,6 @@
 import { degrees, PDFArray, PDFDict, PDFDocument, PDFName, PDFNull, type PDFObject, PDFPageLeaf, PDFRef, rgb, StandardFonts } from 'pdf-lib';
 import { ProblemError } from '../problem.js';
-import { enxugarRecursos } from './resources.js';
+import { criarEnxugador } from './resources.js';
 
 export const MAX_TOTAL_PAGES = 500;
 
@@ -101,9 +101,10 @@ export async function splitPdf(doc: PDFDocument, faixas: string[]): Promise<Arra
   const indices = faixas.map((f) => parseRange(f, doc.getPageCount()));
   conferirTotal(indices.reduce((soma, i) => soma + i.length, 0));
   const partes = [];
+  const enxugar = criarEnxugador(doc);
   for (const [n, lista] of indices.entries()) {
     const saida = await PDFDocument.create();
-    const devolver = [esconderPaginasFora(doc, new Set(lista)), enxugarRecursos(doc, lista)];
+    const devolver = [esconderPaginasFora(doc, new Set(lista)), enxugar(lista)];
     try {
       (await saida.copyPages(doc, lista)).forEach((p) => saida.addPage(p));
     } finally {

@@ -143,6 +143,30 @@ describe('ferramentas de PDF', () => {
     expect(objetos).toContain('FOTO-UM');
   });
 
+  it('imagem usada por máscara, sem ser citada na página, não some', async () => {
+    const original = await PDFDocument.create();
+    const ctx = original.context;
+    const foto = ctx.register(ctx.stream('FOTO-UM', { Type: 'XObject', Subtype: 'Image', Width: 1, Height: 1 }));
+    const mascara = ctx.register(ctx.stream('/I1 Do', { Type: 'XObject', Subtype: 'Form', BBox: [0, 0, 9, 9] }));
+    const { node } = original.addPage([100, 100]);
+    node.set(PDFName.of('Resources'), ctx.obj({ XObject: { I1: foto }, ExtGState: { G0: { SMask: { S: 'Luminosity', G: mascara } } } }));
+    node.set(PDFName.of('Contents'), ctx.register(ctx.stream('/G0 gs 0 0 9 9 re f')));
+    const [parte] = await splitPdf(await PDFDocument.load(await original.save()), ['1']);
+    expect(await conteudoBruto(parte!.pdf)).toContain('FOTO-UM');
+  });
+
+  it('conteúdo que infla muito não prende a API, nem com várias faixas', async () => {
+    for (const trecho of ['/a ', '0 0 m ']) {
+      const original = await PDFDocument.create();
+      const { node } = original.addPage([100, 100]);
+      node.set(PDFName.of('Contents'), original.context.register(original.context.flateStream(trecho.repeat(95_000_000 / trecho.length))));
+      const doc = await PDFDocument.load(await original.save());
+      const inicio = performance.now();
+      expect(await splitPdf(doc, Array(50).fill('1'))).toHaveLength(50);
+      expect(performance.now() - inicio, trecho).toBeLessThan(3000);
+    }
+  });
+
   it('anotações malformadas em página fora da faixa não impedem a divisão', async () => {
     const original = await PDFDocument.create();
     original.addPage([100, 100]);
