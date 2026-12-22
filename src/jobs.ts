@@ -249,29 +249,44 @@ export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) =
   };
   ciclo = Promise.all([lacoJobs(), lacoWebhooks()]).then(() => undefined);
 
-  const varrer = async () => {
-    try {
-      const n = await sweepAllExpiredFiles(deps, 100, () => parado);
-      if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
-      const p = await purgeAllJobPayloads(deps, JOB_PAYLOAD_RETENTION_DAYS, 500, () => parado);
-      if (p) log(`retenção: payload de ${p} trabalho(s) antigo(s) apagado(s)`);
-    } catch (erro) {
-      log('falha na varredura de retenção', erro);
-    }
+  // Cada varredura pula o disparo se a anterior ainda roda (listar um bucket grande pode passar do intervalo).
+  let varrendo: Promise<void> | null = null;
+  let varrendoOrfaos: Promise<void> | null = null;
+  const varrer = () => {
+    varrendo ??= (async () => {
+      try {
+        const n = await sweepAllExpiredFiles(deps, 100, () => parado);
+        if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
+      } catch (erro) {
+        log('falha na varredura de retenção', erro);
+      }
+      try {
+        const p = await purgeAllJobPayloads(deps, JOB_PAYLOAD_RETENTION_DAYS, 500, () => parado);
+        if (p) log(`retenção: payload de ${p} trabalho(s) antigo(s) apagado(s)`);
+      } catch (erro) {
+        log('falha ao apagar payloads antigos', erro);
+      }
+    })().finally(() => {
+      varrendo = null;
+    });
   };
-  const varrerOrfaos = async () => {
-    try {
-      const n = await sweepOrphanObjects(deps, { idadeMinimaMs: ORPHAN_MIN_AGE_HOURS * 3_600_000, parar: () => parado });
-      if (n) log(`armazenamento: ${n} objeto(s) sem registro apagado(s)`);
-    } catch (erro) {
-      log('falha na varredura de objetos órfãos', erro);
-    }
+  const varrerOrfaos = () => {
+    varrendoOrfaos ??= (async () => {
+      try {
+        const n = await sweepOrphanObjects(deps, { idadeMinimaMs: ORPHAN_MIN_AGE_HOURS * 3_600_000, parar: () => parado });
+        if (n) log(`armazenamento: ${n} objeto(s) sem registro apagado(s)`);
+      } catch (erro) {
+        log('falha na varredura de objetos órfãos', erro);
+      }
+    })().finally(() => {
+      varrendoOrfaos = null;
+    });
   };
-  void varrer();
-  void varrerOrfaos();
-  const timer = setInterval(() => void varrer(), RETENTION_SWEEP_MS);
+  varrer();
+  varrerOrfaos();
+  const timer = setInterval(varrer, RETENTION_SWEEP_MS);
   timer.unref();
-  const timerOrfaos = setInterval(() => void varrerOrfaos(), ORPHAN_SWEEP_MS);
+  const timerOrfaos = setInterval(varrerOrfaos, ORPHAN_SWEEP_MS);
   timerOrfaos.unref();
 
   return {
@@ -279,7 +294,8 @@ export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) =
       parado = true;
       clearInterval(timer);
       clearInterval(timerOrfaos);
-      await ciclo;
+      // Espera as varreduras em curso (param no próximo lote) antes de quem chamou fechar o banco.
+      await Promise.all([ciclo, varrendo, varrendoOrfaos]);
     },
   };
 }

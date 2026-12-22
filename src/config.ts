@@ -5,6 +5,9 @@ const booleano = z
   .default('false')
   .transform((v) => v === 'true' || v === '1');
 
+/** Maior atraso que o setInterval do Node aceita; acima disso ele vira 1 ms. */
+const MAX_TIMER_MS = 2_147_483_647;
+
 const esquema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(8100),
   HOST: z.string().default('0.0.0.0'),
@@ -26,11 +29,11 @@ const esquema = z.object({
   RENDER_MAX_QUEUE: z.coerce.number().int().min(0).max(200).default(10),
   CHROMIUM_PATH: z.string().min(1).optional(),
   FILE_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
-  RETENTION_SWEEP_MS: z.coerce.number().int().min(1000).default(3_600_000),
+  RETENTION_SWEEP_MS: z.coerce.number().int().min(1000).max(MAX_TIMER_MS).default(3_600_000),
   /** Dias depois do fim de um trabalho até apagar o payload dele (o HTML do documento); o resto do job fica. */
   JOB_PAYLOAD_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(7),
   /** Intervalo da varredura de objetos sem registro no banco (lista o bucket inteiro). */
-  ORPHAN_SWEEP_MS: z.coerce.number().int().min(60_000).default(21_600_000),
+  ORPHAN_SWEEP_MS: z.coerce.number().int().min(60_000).max(MAX_TIMER_MS).default(21_600_000),
   /** Idade mínima, em horas, para um objeto sem registro ser apagado (protege envios em andamento). */
   ORPHAN_MIN_AGE_HOURS: z.coerce.number().int().min(1).max(720).default(24),
   JOBS_POLL_MS: z.coerce.number().int().min(50).max(60_000).default(1000),

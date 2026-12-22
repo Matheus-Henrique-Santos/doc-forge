@@ -51,8 +51,13 @@ export async function saveFile(
     );
     return rows[0]!;
   } catch (erro) {
-    // Sem a linha o objeto nunca seria achado nem vencido: sai na hora (se nem isso der, a varredura de órfãos pega).
-    await storage.delete(chave).catch(() => undefined);
+    // Sem a linha o objeto nunca seria achado nem vencido: sai na hora. Se a conexão caiu depois do COMMIT a linha
+    // existe, e na dúvida (banco fora) o objeto fica para a varredura de órfãos.
+    const existe = await db
+      .query('SELECT 1 FROM files WHERE storage_key = $1', [chave])
+      .then((r) => (r.rowCount ?? 0) > 0)
+      .catch(() => true);
+    if (!existe) await storage.delete(chave).catch(() => undefined);
     throw erro;
   }
 }
@@ -147,6 +152,7 @@ export async function sweepOrphanObjects(
       const { rows } = await db.query<{ storage_key: string }>('SELECT storage_key FROM files WHERE storage_key = ANY($1::text[])', [candidatos]);
       const conhecidas = new Set(rows.map((r) => r.storage_key));
       for (const chave of candidatos) {
+        if (opcoes.parar?.()) return apagados;
         if (conhecidas.has(chave)) continue;
         await storage.delete(chave);
         apagados++;
