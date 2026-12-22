@@ -37,3 +37,8 @@ export function pngRuidoso(largura: number, altura: number, semente = 1): Buffer
   }
   return png(largura, altura, deflateSync(linhas));
 }
+
+/** PNG RGB liso de largura × altura: arquivo pequeno, mas decodificar custa o mesmo que qualquer outro do mesmo tamanho. */
+export function pngLiso(largura: number, altura: number): Buffer {
+  return png(largura, altura, deflateSync(Buffer.alloc((largura * 3 + 1) * altura)));
+}

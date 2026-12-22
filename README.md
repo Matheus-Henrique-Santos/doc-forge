@@ -20,6 +20,7 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | Tipo de arquivo | Conferido pelo conteúdo (magic bytes), não pelo nome | `nota.pdf` com HTML dentro é recusado (415) |
 | HTML → PDF | Chromium headless via Playwright | CSS moderno (grid, flex, fontes) igual ao navegador, o que o dompdf não faz |
 | Isolamento do render | JavaScript desligado, rede bloqueada, timeout, limite de páginas e de concorrência | HTML de terceiro não consegue buscar URLs internas (SSRF) nem travar o serviço |
+| Trabalho pesado em CPU | Imagens → PDF e aplicação de templates em `worker_threads` (`WORKER_THREADS`, padrão 2; fila `WORKER_MAX_QUEUE`, padrão 20) | Um PNG de 35 MP ou um template pesado não trava as outras requisições nem o `/health` |
 | Erros | `application/problem+json` (RFC 9457) com `code` estável | Cliente trata por código, não por texto |
 | Testes | Vitest + Testcontainers (PostgreSQL e RustFS reais) | Testa o que roda em produção, sem mocks de banco |
 
@@ -123,7 +124,7 @@ curl -s http://localhost:8100/v1/renders \
 
 As operações de PDF trabalham sobre arquivos já guardados (upload, render ou outra operação) e geram arquivos novos (`source: "transform"`); o original nunca muda. Limite de 500 páginas no resultado. Códigos: `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` (carimbo com emoji) e `too_many_pages` (422).
 
-Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. A orientação EXIF é respeitada, então a foto tirada em pé sai em pé. Limite de 40 milhões de pixels por PNG e 60 milhões por pedido (um A4 a 600 dpi tem 35). Códigos: `not_an_image`, `invalid_image` e `image_too_large` (422); `images_too_large` (413).
+Imagens → PDF (ex.: fotos de documentos tiradas no celular): em `fit` (padrão) cada página tem o tamanho da imagem a 96 dpi mais a margem; em `A4`/`Letter` a imagem é centralizada mantendo a proporção e a página fica em paisagem quando a imagem é mais larga que alta. A orientação EXIF é respeitada, então a foto tirada em pé sai em pé. Limite de 40 milhões de pixels por PNG e 60 milhões por pedido (um A4 a 600 dpi tem 35). A conversão roda numa thread de trabalho, fora da que atende as requisições. Códigos: `not_an_image`, `invalid_image` e `image_too_large` (422); `images_too_large` (413).
 
 Render assíncrono: erros de dados (template inexistente, variável faltando, HTML grande demais) voltam na hora, como no síncrono; o PDF é gerado por um worker no próprio processo, com a fila no PostgreSQL (`FOR UPDATE SKIP LOCKED`, sem Redis). Erro de render (`too_many_pages`, `render_timeout`) termina o trabalho como `failed`; falha inesperada (inclusive `renderer_busy`) tenta até 3 vezes, esperando 10 s e depois 40 s entre as tentativas, e um trabalho preso por um processo que caiu volta para a fila quando a lease vence (`JOBS_LEASE_MS`, 2 min) — cada pega gera um token de lease e só o dono atual conclui, então um worker atrasado nunca sobrescreve o resultado. Se a lease vencer na 3ª tentativa (o processo cai sempre no mesmo documento), o trabalho termina `failed` com `lease_expired` e avisa por webhook. Consulte `GET /v1/jobs/{id}` ou receba um webhook.
 
@@ -142,6 +143,8 @@ Cota por cliente: cada chave tem um balde de `RATE_LIMIT_BURST` requisições (p
 Comprimir devolve `compressed`, `bytesBefore` e `bytesAfter`; se o Ghostscript não conseguir diminuir, o arquivo novo é cópia do original (`compressed: false`). Roda com `-dSAFER` (o PDF não lê nem grava arquivos do servidor), sem shell, com tempo máximo (`COMPRESS_TIMEOUT_MS`, 60 s) e no máximo `COMPRESS_CONCURRENCY` (2) ao mesmo tempo. Códigos: `compress_failed` e `compress_timeout` (422), `compressor_busy` e `compressor_unavailable` (503).
 
 Helpers: `{{money centavos}}` → `R$ 1.234,56` (inteiro em centavos), `{{date iso}}` → `06/12/2026` e `{{date iso "datetime"}}` → `06/12/2026, 12:00` (fuso America/Sao_Paulo), `{{upper texto}}`. Partials e acesso a protótipos ficam desligados. Códigos: `invalid_template`, `missing_variable`, `invalid_helper_argument` (422), `template_not_found` (404), `template_too_large` (413, limite 512 KB).
+
+Aplicar o template aos dados (render e prévia) roda numa thread de trabalho com tempo máximo (`TEMPLATE_TIMEOUT_MS`, padrão 2 s). Blocos `{{#each}}` aninhados sobre listas grandes que passarem disso encerram a thread e voltam `422 template_timeout` (com `timeoutMs`); os outros pedidos não esperam por ele.
 
 Criar a chave de um sistema (é exibida uma vez só):
 
@@ -166,6 +169,7 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 415 | `unsupported_media_type` | Upload sem multipart ou corpo que não é `application/json` | Ajustar o `Content-Type` |
 | 422 | `too_many_pages`, `render_timeout` | Documento acima do limite de páginas ou do tempo de render | Dividir o documento ou simplificar o HTML |
 | 422 | `invalid_template`, `missing_variable`, `invalid_helper_argument` | Handlebars com erro, variável usada sem valor, argumento de helper inválido | Corrigir o template ou os `data` |
+| 422 | `template_timeout` | Aplicar o template aos dados passou de `TEMPLATE_TIMEOUT_MS` (`timeoutMs`) | Evitar `{{#each}}` aninhado sobre listas grandes ou enviar menos dados |
 | 422 | `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` | Operação de PDF sobre arquivo errado, protegido, intervalo fora das páginas, carimbo com emoji | Ajustar o arquivo ou os parâmetros |
 | 422 | `not_an_image`, `invalid_image` | Imagens → PDF com arquivo que não é imagem ou está corrompido | Enviar PNG/JPEG válido |
 | 422 | `compress_failed`, `compress_timeout` | Ghostscript não conseguiu ou passou de `COMPRESS_TIMEOUT_MS` | Usar o original |
@@ -173,7 +177,8 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 422 | `invalid_margins` | As margens não deixam espaço para o conteúdo | Diminuir as margens |
 | 422 | `webhook_url_not_allowed`, `insecure_webhook_url` | Webhook para rede privada ou sem `https` em produção | Usar URL pública `https` |
 | 429 | `rate_limited` | Cliente passou da cota (`RATE_LIMIT_PER_MINUTE`, padrão 600/min); cabeçalho `Retry-After` e `retryAfterSeconds` | Esperar os segundos indicados |
-| 503 | `renderer_busy`, `compressor_busy` | Fila de render/compressão cheia (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |
+| 503 | `renderer_busy`, `compressor_busy`, `workers_busy` | Fila de render, compressão ou das threads de trabalho cheia (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |
+| 503 | `shutting_down` | O processo está encerrando (`retryAfterSeconds`) | Tentar de novo em instantes |
 | 503 | `compressor_unavailable` | Ghostscript ausente no servidor | Avisar o operador |
 | 500 | `internal_error` | Falha inesperada (detalhe só no log) | Tentar de novo; persistindo, avisar o operador |
 

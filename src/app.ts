@@ -16,6 +16,7 @@ import { webhooksRoutes } from './routes/webhooks.js';
 import type { PdfRenderer } from './render/renderer.js';
 import type { Storage } from './storage.js';
 import { createRateLimiter, type RateLimiter } from './ratelimit.js';
+import { createWorkerPool, type WorkerPool } from './workers/pool.js';
 import { z } from 'zod';
 
 // Mensagens de validação em português (zod 4). Campo ausente ganha uma frase direta em vez de
@@ -32,7 +33,12 @@ export interface Deps {
   renderer: PdfRenderer;
   /** Opcional: sem ele o app cria um a partir de RATE_LIMIT_PER_MINUTE/RATE_LIMIT_BURST. */
   rateLimiter?: RateLimiter;
+  /** Opcional: sem ele o app cria um a partir de WORKER_THREADS/WORKER_MAX_QUEUE/TEMPLATE_TIMEOUT_MS e o fecha no close(). */
+  workers?: WorkerPool;
 }
+
+/** Deps depois de completadas pelo buildApp. */
+export type AppDeps = Deps & { rateLimiter: RateLimiter; workers: WorkerPool };
 
 /** Níveis de aninhamento aceitos no JSON: muito acima de qualquer uso, e longe de estourar a pilha adiante. */
 const MAX_PROFUNDIDADE = 100;
@@ -57,16 +63,21 @@ function problemaNoCorpo(corpo: unknown): string | null {
 }
 
 export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
-  const deps: Deps = {
+  const config = depsEntrada.config;
+  const deps: AppDeps = {
     ...depsEntrada,
-    rateLimiter:
-      depsEntrada.rateLimiter ??
-      createRateLimiter({ perMinute: depsEntrada.config.RATE_LIMIT_PER_MINUTE, burst: depsEntrada.config.RATE_LIMIT_BURST }),
+    rateLimiter: depsEntrada.rateLimiter ?? createRateLimiter({ perMinute: config.RATE_LIMIT_PER_MINUTE, burst: config.RATE_LIMIT_BURST }),
+    workers:
+      depsEntrada.workers ??
+      createWorkerPool({ threads: config.WORKER_THREADS, maxQueue: config.WORKER_MAX_QUEUE, templateTimeoutMs: config.TEMPLATE_TIMEOUT_MS }),
   };
   const app = Fastify({
     logger: opcoes.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,
     bodyLimit: 1024 * 1024,
   }).withTypeProvider<ZodTypeProvider>();
+
+  // close() espera as requisições em andamento e só então encerra as threads (as tarefas delas já terminaram).
+  if (!depsEntrada.workers) app.addHook('onClose', () => deps.workers.close());
 
   app.setValidatorCompiler(validatorCompiler);
   app.setSerializerCompiler(serializerCompiler);
@@ -165,6 +176,7 @@ const ERROS: Record<string, string> = {
   404: 'Não existe ou é de outro cliente',
   422: 'Regra violada (ver `code`)',
   429: 'Limite de requisições do cliente atingido (`rate_limited`, com Retry-After)',
+  503: 'Ocupado ou encerrando (`renderer_busy`, `compressor_busy`, `workers_busy`, `shutting_down`; com `retryAfterSeconds`)',
 };
 const PROBLEMA = {
   type: 'object',

@@ -2,9 +2,9 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { authenticate, requireScope } from '../auth.js';
-import type { Deps } from '../app.js';
+import type { AppDeps } from '../app.js';
 import { ProblemError } from '../problem.js';
-import { renderTemplate, validateTemplate } from '../templates/engine.js';
+import { validateTemplate } from '../templates/engine.js';
 import { findTemplate, presentTemplate, saveTemplate } from '../templates/store.js';
 
 export const templateName = z.string().regex(/^[a-z0-9_-]{1,64}$/, 'use de 1 a 64 caracteres: a-z, 0-9, _ ou -');
@@ -12,7 +12,7 @@ const MAX_TEMPLATE_BYTES = 512 * 1024;
 
 const dados = z.record(z.string(), z.unknown());
 
-export function templatesRoutes(deps: Deps): FastifyPluginAsync {
+export function templatesRoutes(deps: AppDeps): FastifyPluginAsync {
   const { db } = deps;
   const naoEncontrado = (nome: string, versao?: number) =>
     new ProblemError(404, 'template_not_found', versao ? `Template ${nome} v${versao} não encontrado.` : `Template ${nome} não encontrado.`);
@@ -77,7 +77,7 @@ export function templatesRoutes(deps: Deps): FastifyPluginAsync {
         const { data, version } = request.body;
         const t = await findTemplate(db, request.client.id, request.params.name, version);
         if (!t) throw naoEncontrado(request.params.name, version);
-        const html = renderTemplate(t.html, t.css, data ?? t.sample_data ?? {});
+        const html = await deps.workers.renderTemplate(t.html, t.css, data ?? t.sample_data ?? {});
         // A prévia é HTML do próprio cliente: CSP bloqueia scripts e rede se alguém abrir no navegador.
         return reply
           .type('text/html; charset=utf-8')
