@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer, type IncomingHttpHeaders } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
@@ -12,8 +12,8 @@ import { loadConfig, type Config } from '../src/config.js';
 import { createPool, migrate, type Db } from '../src/db.js';
 import { DEV_KEY } from '../src/keys.js';
 import { createChromiumRenderer, type PdfRenderer } from '../src/render/renderer.js';
-import { sweepAllExpiredFiles, sweepExpiredFiles } from '../src/files.js';
-import { claimJob, processJob, runOnce, startBackground } from '../src/jobs.js';
+import { saveFile, sweepAllExpiredFiles, sweepExpiredFiles, sweepOrphanObjects } from '../src/files.js';
+import { claimJob, processJob, purgeAllJobPayloads, purgeJobPayloads, runOnce, startBackground } from '../src/jobs.js';
 import { deliverDue, sign } from '../src/webhooks.js';
 import { createS3Storage } from '../src/storage.js';
 import { ProblemError } from '../src/problem.js';
@@ -72,7 +72,7 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql', '007_job_backoff.sql', '008_job_lease_owner.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql', '007_job_backoff.sql', '008_job_lease_owner.sql', '009_job_payload_purge.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();
@@ -700,6 +700,87 @@ describe('retenção', () => {
     expect(await sweepExpiredFiles(deps)).toBeGreaterThanOrEqual(1);
     expect((await db.query('SELECT 1 FROM files WHERE id = $1', [corpo.id])).rowCount).toBe(0);
     await expect(deps.storage.get(rows[0]!.storage_key)).rejects.toThrow();
+  });
+
+  /** Todas as chaves do bucket, atravessando as páginas. */
+  async function chaves(): Promise<string[]> {
+    const todas: string[] = [];
+    let next: string | undefined;
+    do {
+      const pagina = await deps.storage.list(next);
+      todas.push(...pagina.objects.map((o) => o.key));
+      next = pagina.next;
+    } while (next);
+    return todas;
+  }
+
+  it('INSERT que falha não deixa o objeto para trás', async () => {
+    const semCliente = randomUUID(); // client_id sem linha em api_clients: o INSERT viola a chave estrangeira
+    await expect(saveFile(deps, semCliente, PDF, 'application/pdf', 'perdido.pdf')).rejects.toThrow();
+    expect((await chaves()).filter((k) => k.startsWith(`${semCliente}/`))).toEqual([]);
+  });
+
+  it('varredura de órfãos: apaga objeto sem linha com mais de 24 h e não toca em envio em andamento', async () => {
+    const orfao = `${randomUUID()}/${randomUUID()}`;
+    await deps.storage.put(orfao, PDF, 'application/pdf');
+    await deps.storage.put('backup/manual.txt', Buffer.from('não é do serviço'), 'text/plain');
+    const guardado = (await upload(DEV_KEY, PDF, 'guardado.pdf')).json().id;
+    const dia = 24 * 3_600_000;
+
+    // Agora: o órfão tem segundos de vida, igual a um envio entre o put e o INSERT → fica.
+    expect(await sweepOrphanObjects(deps, { idadeMinimaMs: dia })).toBe(0);
+    expect(await chaves()).toContain(orfao);
+
+    // Envios concorrentes com a varredura rodando (agora real): nenhum perde o objeto.
+    const [envios] = await Promise.all([
+      Promise.all(Array.from({ length: 10 }, (_, i) => upload(DEV_KEY, PDF, `simultaneo-${i}.pdf`))),
+      sweepOrphanObjects(deps, { idadeMinimaMs: dia }),
+    ]);
+    for (const e of envios) {
+      expect(e.statusCode).toBe(201);
+      expect((await fetch(e.json().downloadUrl)).status).toBe(200);
+    }
+
+    // 25 h depois: só o órfão sai; arquivo com linha e chave que não é do serviço ficam.
+    expect(await sweepOrphanObjects(deps, { idadeMinimaMs: dia, agora: Date.now() + 25 * 3_600_000 })).toBe(1);
+    const depois = await chaves();
+    expect(depois).not.toContain(orfao);
+    expect(depois).toContain('backup/manual.txt');
+    const linha = await app.inject({ method: 'GET', url: `/v1/files/${guardado}`, headers: auth(DEV_KEY) });
+    expect((await fetch(linha.json().downloadUrl)).status).toBe(200);
+    await deps.storage.delete('backup/manual.txt');
+  });
+
+  it('payload de trabalho terminado há mais do prazo é apagado em lotes; o job continua consultável', async () => {
+    while (await runOnce(deps, 60_000));
+    const pedir = async (html: string) =>
+      (await app.inject({ method: 'POST', url: '/v1/renders', headers: auth(DEV_KEY), payload: { html, async: true } })).json().id as string;
+    const antigos = [await pedir('<p>antigo 1</p>'), await pedir('<p>antigo 2</p>'), await pedir('<p>antigo 3</p>')];
+    while (await runOnce(deps, 60_000));
+    const recente = await pedir('<p>recente</p>');
+    while (await runOnce(deps, 60_000));
+    const naFila = await pedir('<p>na fila</p>');
+    await db.query("UPDATE jobs SET finished_at = now() - interval '8 days' WHERE id = ANY($1::uuid[])", [antigos]);
+    // A fila também fica "antiga", mas não terminou: nunca perde o payload.
+    await db.query("UPDATE jobs SET created_at = now() - interval '30 days' WHERE id = $1", [naFila]);
+
+    expect(await purgeJobPayloads(deps, 7, 2)).toBe(2);
+    expect(await purgeAllJobPayloads(deps, 7, 2)).toBe(1);
+    expect(await purgeAllJobPayloads(deps, 7, 2)).toBe(0);
+
+    const { rows } = await db.query<{ id: string; payload: Record<string, unknown>; purgado: boolean }>(
+      'SELECT id, payload, payload_purged_at IS NOT NULL AS purgado FROM jobs WHERE id = ANY($1::uuid[])',
+      [[...antigos, recente, naFila]],
+    );
+    const porId = new Map(rows.map((r) => [r.id, r]));
+    for (const id of antigos) expect(porId.get(id)).toMatchObject({ payload: {}, purgado: true });
+    expect(porId.get(recente)).toMatchObject({ purgado: false, payload: { html: '<p>recente</p>' } });
+    expect(porId.get(naFila)).toMatchObject({ purgado: false, payload: { html: '<p>na fila</p>' } });
+
+    const job = await app.inject({ method: 'GET', url: `/v1/jobs/${antigos[0]}`, headers: auth(DEV_KEY) });
+    expect(job.statusCode).toBe(200);
+    expect(job.json()).toMatchObject({ status: 'succeeded', file: { source: 'render' } });
+    while (await runOnce(deps, 60_000));
   });
 });
 

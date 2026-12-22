@@ -40,15 +40,21 @@ export async function saveFile(
   const chave = `${clientId}/${id}`;
   const sha256 = createHash('sha256').update(conteudo).digest('hex');
   await storage.put(chave, conteudo, tipo);
-  const { rows } = await db.query<FileRow>(
-    `INSERT INTO files (id, client_id, filename, content_type, size_bytes, sha256, storage_key, source, pages, template_name, template_version, expires_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + make_interval(days => $12)) RETURNING *`,
-    [
-      id, clientId, nome, tipo, conteudo.length, sha256, chave, extra.source, extra.pages ?? null,
-      extra.template?.name ?? null, extra.template?.version ?? null, config.FILE_RETENTION_DAYS,
-    ],
-  );
-  return rows[0]!;
+  try {
+    const { rows } = await db.query<FileRow>(
+      `INSERT INTO files (id, client_id, filename, content_type, size_bytes, sha256, storage_key, source, pages, template_name, template_version, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now() + make_interval(days => $12)) RETURNING *`,
+      [
+        id, clientId, nome, tipo, conteudo.length, sha256, chave, extra.source, extra.pages ?? null,
+        extra.template?.name ?? null, extra.template?.version ?? null, config.FILE_RETENTION_DAYS,
+      ],
+    );
+    return rows[0]!;
+  } catch (erro) {
+    // Sem a linha o objeto nunca seria achado nem vencido: sai na hora (se nem isso der, a varredura de órfãos pega).
+    await storage.delete(chave).catch(() => undefined);
+    throw erro;
+  }
 }
 
 /**
@@ -117,4 +123,36 @@ export async function sweepAllExpiredFiles(
     if (n < lote) break;
   }
   return total;
+}
+
+/** Chave que o próprio serviço grava: `<cliente>/<arquivo>`, dois UUIDs. Qualquer outra coisa no bucket não é tocada. */
+const CHAVE_DO_SERVICO = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * Apaga objetos do bucket que não têm linha em `files` (processo que caiu entre gravar o objeto e o INSERT). Só
+ * considera objetos com mais de `idadeMinimaMs`: um envio em andamento grava o objeto segundos antes da linha, então
+ * nunca é confundido com órfão. Devolve quantos apagou.
+ */
+export async function sweepOrphanObjects(
+  { db, storage }: Pick<Deps, 'db' | 'storage'>,
+  opcoes: { idadeMinimaMs: number; agora?: number; parar?: () => boolean },
+): Promise<number> {
+  const limite = (opcoes.agora ?? Date.now()) - opcoes.idadeMinimaMs;
+  let apagados = 0;
+  let next: string | undefined;
+  do {
+    const pagina = await storage.list(next);
+    const candidatos = pagina.objects.filter((o) => CHAVE_DO_SERVICO.test(o.key) && o.lastModified.getTime() <= limite).map((o) => o.key);
+    if (candidatos.length > 0) {
+      const { rows } = await db.query<{ storage_key: string }>('SELECT storage_key FROM files WHERE storage_key = ANY($1::text[])', [candidatos]);
+      const conhecidas = new Set(rows.map((r) => r.storage_key));
+      for (const chave of candidatos) {
+        if (conhecidas.has(chave)) continue;
+        await storage.delete(chave);
+        apagados++;
+      }
+    }
+    next = pagina.next;
+  } while (next && !opcoes.parar?.());
+  return apagados;
 }

@@ -136,7 +136,7 @@ $ok = abs(time() - $t) <= 300
     && hash_equals(hash_hmac('sha256', $t . '.' . $request->getContent(), config('services.doc_forge.webhook_secret')), $v1);
 ```
 
-Retenção: todo arquivo tem `expiresAt` (`FILE_RETENTION_DAYS`, padrão 30 dias). Vencido, responde `404` e uma varredura periódica apaga o objeto e o registro, em lotes de 100 até não sobrar nenhum vencido.
+Retenção: todo arquivo tem `expiresAt` (`FILE_RETENTION_DAYS`, padrão 30 dias). Vencido, responde `404` e uma varredura periódica apaga o objeto e o registro, em lotes de 100 até não sobrar nenhum vencido. O payload de um trabalho assíncrono (o HTML do documento) é apagado `JOB_PAYLOAD_RETENTION_DAYS` (padrão 7) dias depois que ele termina; status, arquivo, erro e datas continuam em `GET /v1/jobs/{id}`. Um objeto gravado cujo registro não chegou ao banco é removido na hora; se o processo cair nesse meio, uma varredura a cada `ORPHAN_SWEEP_MS` (6 h) apaga objetos sem registro com mais de `ORPHAN_MIN_AGE_HOURS` (24 h). Ela só olha chaves no formato do serviço (`<cliente>/<arquivo>`) e nunca pega um envio em andamento.
 
 Cota por cliente: cada chave tem um balde de `RATE_LIMIT_BURST` requisições (padrão = o limite por minuto) que se recarrega a `RATE_LIMIT_PER_MINUTE` por minuto (padrão 600; `0` desliga). Toda resposta autenticada traz `RateLimit-Limit` e `RateLimit-Remaining`; acima da cota vem `429 rate_limited` com `Retry-After`. O balde fica na memória do processo: com N réplicas, o teto efetivo é N vezes o configurado.
 
