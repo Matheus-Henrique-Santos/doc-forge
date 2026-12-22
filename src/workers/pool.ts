@@ -95,6 +95,14 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
       }
     });
     worker.on('error', (erro) => entregar(t, { erro }));
+    // Resposta que não pôde ser lida: a tarefa falha, e a thread continua servindo as próximas.
+    worker.on('messageerror', (erro) => {
+      entregar(t, { erro });
+      if (todos.has(t)) {
+        livres.push(t);
+        bombear();
+      }
+    });
     worker.on('exit', (codigo) => {
       todos.delete(t);
       const i = livres.indexOf(t);
@@ -107,7 +115,15 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
   }
 
   function despachar(p: Pendente): void {
-    const t = livres.pop() ?? criar();
+    let t: Trabalhador;
+    try {
+      t = livres.pop() ?? criar();
+    } catch (erro) {
+      // Thread que nem chegou a ser criada: a tarefa já saiu da fila e não pode ficar sem resposta.
+      p.reject(erro instanceof Error ? erro : new Error(String(erro)));
+      terminou();
+      return;
+    }
     t.atual = p;
     t.worker.ref();
     if (t.pronto) iniciar(t, p);
@@ -121,6 +137,7 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
         todos.delete(t);
         entregar(t, { erro: estourou() });
         void t.worker.terminate();
+        bombear();
       }, p.timeoutMs);
     }
     t.worker.postMessage(p.tarefa);
@@ -159,7 +176,7 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
         new ProblemError(
           422,
           'template_timeout',
-          `Aplicar o template aos dados passou de ${limite / 1000} s. Confira blocos {{#each}} aninhados sobre listas grandes.`,
+          `Aplicar o template aos dados passou de ${(limite / 1000).toLocaleString('pt-BR')} s. Confira blocos {{#each}} aninhados sobre listas grandes.`,
           { timeoutMs: limite },
         ),
       );

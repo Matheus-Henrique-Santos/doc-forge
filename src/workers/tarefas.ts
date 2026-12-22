@@ -22,9 +22,10 @@ async function executar(tarefa: Tarefa): Promise<{ valor: unknown; transferir: A
     case 'imagesToPdf': {
       const imagens = tarefa.imagens.map((i) => ({ ...i, bytes: comoBuffer(i.bytes) }));
       const { pdf, pages } = await imagesToPdf(imagens, { pageSize: tarefa.pageSize, margin: tarefa.margin });
-      // Cópia própria do PDF para transferir (sem copiar de novo) à thread principal.
-      const bytes = new Uint8Array(pdf);
-      return { valor: { pdf: bytes, pages }, transferir: [bytes.buffer] };
+      // O Buffer de imagesToPdf é dono do ArrayBuffer inteiro (Buffer.from de um Uint8Array copia): vai por transferência.
+      const proprio = pdf.byteOffset === 0 && pdf.byteLength === pdf.buffer.byteLength;
+      const bytes = proprio ? new Uint8Array(pdf.buffer) : new Uint8Array(pdf);
+      return { valor: { pdf: bytes, pages }, transferir: [bytes.buffer as ArrayBuffer] };
     }
     case 'renderTemplate':
       return { valor: renderTemplate(tarefa.html, tarefa.css, tarefa.dados), transferir: [] };

@@ -71,7 +71,8 @@ describe('threads de trabalho', () => {
     const inicio = performance.now();
     const { resultado: erro, piorSondaMs } = await sondar(() => p.renderTemplate(LACO, '', mil).catch((e: unknown) => e));
     expect(erro).toMatchObject({ status: 422, code: 'template_timeout', extra: { timeoutMs: 200 } });
-    expect(performance.now() - inicio).toBeLessThan(1500);
+    // Inclui a partida da thread a partir do .ts; o tempo-limite em si só conta depois dela.
+    expect(performance.now() - inicio).toBeLessThan(3000);
     expect(piorSondaMs).toBeLessThan(200);
     expect(await p.renderTemplate('<b>{{upper x}}</b>', '', { x: 'ok' })).toBe('<b>OK</b>');
   });
@@ -93,7 +94,7 @@ describe('threads de trabalho', () => {
     expect(await naFila).toBe('1');
   });
 
-  it('close() espera o que está rodando e depois recusa tarefas novas', async () => {
+  it('close() recusa tarefas novas na hora e espera as que estão rodando ou na fila', async () => {
     const p = createWorkerPool({ threads: 2, maxQueue: 10, templateTimeoutMs: 2000 });
     const imagem = { bytes: pngLiso(4000, 3000), type: 'image/png' as const, label: 'A foto' };
     let terminou = false;
@@ -101,10 +102,13 @@ describe('threads de trabalho', () => {
       terminou = true;
       return r;
     });
+    const naFila = p.renderTemplate('{{a}}', '', { a: 'na fila' });
     await new Promise((r) => setTimeout(r, 20));
-    await p.close();
-    expect(terminou).toBe(true);
-    expect((await conversao).pages).toBe(1);
+    const fechando = p.close();
     await expect(p.renderTemplate('{{a}}', '', { a: 1 })).rejects.toMatchObject({ status: 503, code: 'shutting_down' });
+    await fechando;
+    expect(terminou).toBe(true);
+    expect(await naFila).toBe('na fila');
+    expect((await conversao).pages).toBe(1);
   });
 });
