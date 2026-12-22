@@ -1,0 +1,114 @@
+import { setImmediate as imediato, setTimeout as espera } from 'node:timers/promises';
+import { PDFDocument } from 'pdf-lib';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ProblemError } from '../src/problem.js';
+import { createWorkerPool, type WorkerPool } from '../src/workers/pool.js';
+import { pngLiso } from './support/png.js';
+
+const abertos: WorkerPool[] = [];
+function pool(opcoes: Partial<Parameters<typeof createWorkerPool>[0]> = {}): WorkerPool {
+  const p = createWorkerPool({ threads: 2, maxQueue: 10, templateTimeoutMs: 2000, ...opcoes });
+  abertos.push(p);
+  return p;
+}
+afterEach(async () => {
+  await Promise.all(abertos.splice(0).map((p) => p.close()));
+});
+
+/**
+ * Enquanto o trabalho roda, a thread principal atende "sondas" que, como uma requisição ao /health, precisam de várias
+ * voltas do laço de eventos. Devolve a sonda mais lenta e a fração do tempo em que a thread principal ficou ocupada.
+ * Convertendo na própria thread (como antes), a pior sonda de um PNG de 35 MP passava de 1,5 s e a ocupação de 90%.
+ */
+async function sondar<T>(trabalho: () => Promise<T>): Promise<{ resultado: T; piorSondaMs: number; ocupacao: number }> {
+  await espera(20);
+  const antes = performance.eventLoopUtilization();
+  let fim = false;
+  let pior = 0;
+  const tarefa = trabalho().finally(() => {
+    fim = true;
+  });
+  while (!fim) {
+    const inicio = performance.now();
+    for (let i = 0; i < 5; i++) {
+      await imediato();
+      await espera(1);
+    }
+    pior = Math.max(pior, performance.now() - inicio);
+  }
+  const resultado = await tarefa;
+  return { resultado, piorSondaMs: pior, ocupacao: performance.eventLoopUtilization(antes).utilization };
+}
+
+/** {{#each}} triplo sobre 1.000 itens = 1 bilhão de voltas: nunca termina a tempo. */
+const LACO = '{{#each l}}{{#each @root.l}}{{#each @root.l}}{{this}}{{/each}}{{/each}}{{/each}}';
+const mil = { l: Array.from({ length: 1000 }, (_, i) => i) };
+
+describe('threads de trabalho', () => {
+  it('PNG de 35 MP vira PDF sem travar a thread principal', async () => {
+    const p = pool();
+    const imagem = { bytes: pngLiso(7000, 5000), type: 'image/png' as const, label: 'A digitalização' };
+    const { resultado, piorSondaMs, ocupacao } = await sondar(() => p.imagesToPdf([imagem], { pageSize: 'A4', margin: 0 }));
+    expect(resultado.pages).toBe(1);
+    expect(Buffer.isBuffer(resultado.pdf)).toBe(true);
+    expect((await PDFDocument.load(resultado.pdf)).getPageCount()).toBe(1);
+    expect(piorSondaMs).toBeLessThan(200);
+    expect(ocupacao).toBeLessThan(0.5);
+  });
+
+  it('erro de domínio volta como ProblemError com código e detalhes', async () => {
+    const p = pool();
+    const quebrado = { bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 0]), type: 'image/png' as const, label: 'A foto' };
+    await expect(p.imagesToPdf([quebrado], { pageSize: 'fit', margin: 0 })).rejects.toMatchObject({ status: 422, code: 'invalid_image' });
+    const erro = await p.renderTemplate('<p>{{nome}}</p>', '', {}).catch((e: unknown) => e);
+    expect(erro).toBeInstanceOf(ProblemError);
+    expect(erro).toMatchObject({ status: 422, code: 'missing_variable', extra: { variable: 'nome' } });
+    expect(await p.renderTemplate('<p>{{money v}}</p>', 'p{color:red}', { v: 1234 })).toMatch(/^<style>p{color:red}<\/style>\n<p>R\$\s12,34<\/p>$/);
+  });
+
+  it('template em laço estoura o tempo, a thread é encerrada e a próxima tarefa roda', async () => {
+    const p = pool({ threads: 1, templateTimeoutMs: 200 });
+    const inicio = performance.now();
+    const { resultado: erro, piorSondaMs } = await sondar(() => p.renderTemplate(LACO, '', mil).catch((e: unknown) => e));
+    expect(erro).toMatchObject({ status: 422, code: 'template_timeout', extra: { timeoutMs: 200 } });
+    // Inclui a partida da thread a partir do .ts; o tempo-limite em si só conta depois dela.
+    expect(performance.now() - inicio).toBeLessThan(3000);
+    expect(piorSondaMs).toBeLessThan(200);
+    expect(await p.renderTemplate('<b>{{upper x}}</b>', '', { x: 'ok' })).toBe('<b>OK</b>');
+  });
+
+  it('tarefa na fila atrás de um laço roda depois que ele é cortado', async () => {
+    const p = pool({ threads: 1, templateTimeoutMs: 300 });
+    const laco = p.renderTemplate(LACO, '', mil).catch((e: unknown) => e);
+    const depois = p.renderTemplate('{{a}}', '', { a: 'depois' });
+    expect(await laco).toMatchObject({ code: 'template_timeout' });
+    expect(await depois).toBe('depois');
+  });
+
+  it('fila cheia → 503 workers_busy com retryAfterSeconds', async () => {
+    const p = pool({ threads: 1, maxQueue: 1, templateTimeoutMs: 300 });
+    const rodando = p.renderTemplate(LACO, '', mil).catch((e: unknown) => e);
+    const naFila = p.renderTemplate('{{a}}', '', { a: 1 });
+    await expect(p.renderTemplate('{{a}}', '', { a: 2 })).rejects.toMatchObject({ status: 503, code: 'workers_busy', extra: { retryAfterSeconds: 2 } });
+    expect(await rodando).toMatchObject({ code: 'template_timeout' });
+    expect(await naFila).toBe('1');
+  });
+
+  it('close() recusa tarefas novas na hora e espera as que estão rodando ou na fila', async () => {
+    const p = createWorkerPool({ threads: 2, maxQueue: 10, templateTimeoutMs: 2000 });
+    const imagem = { bytes: pngLiso(4000, 3000), type: 'image/png' as const, label: 'A foto' };
+    let terminou = false;
+    const conversao = p.imagesToPdf([imagem], { pageSize: 'fit', margin: 0 }).then((r) => {
+      terminou = true;
+      return r;
+    });
+    const naFila = p.renderTemplate('{{a}}', '', { a: 'na fila' });
+    await new Promise((r) => setTimeout(r, 20));
+    const fechando = p.close();
+    await expect(p.renderTemplate('{{a}}', '', { a: 1 })).rejects.toMatchObject({ status: 503, code: 'shutting_down' });
+    await fechando;
+    expect(terminou).toBe(true);
+    expect(await naFila).toBe('na fila');
+    expect((await conversao).pages).toBe(1);
+  });
+});

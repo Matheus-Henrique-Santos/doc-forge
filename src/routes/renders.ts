@@ -2,12 +2,11 @@ import type { FastifyPluginAsync } from 'fastify';
 import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import { z } from 'zod';
 import { authenticate, requireScope } from '../auth.js';
-import type { Deps } from '../app.js';
+import type { AppDeps } from '../app.js';
 import { presentFile } from '../files.js';
 import { enqueueRender, findJob, presentJob, renderAndSave } from '../jobs.js';
 import { safeFilename } from '../filetype.js';
 import { ProblemError } from '../problem.js';
-import { renderTemplate } from '../templates/engine.js';
 import { findTemplate } from '../templates/store.js';
 import { templateName } from './templates.js';
 
@@ -52,7 +51,7 @@ const corpo = z.object({
     path: ['template'],
   });
 
-export function rendersRoutes(deps: Deps): FastifyPluginAsync {
+export function rendersRoutes(deps: AppDeps): FastifyPluginAsync {
   return async (instancia) => {
     const app = instancia.withTypeProvider<ZodTypeProvider>();
     app.addHook('onRequest', authenticate(deps.db, deps.rateLimiter));
@@ -67,7 +66,7 @@ export function rendersRoutes(deps: Deps): FastifyPluginAsync {
         if (request.body.template) {
           const t = await findTemplate(deps.db, request.client.id, request.body.template, request.body.version);
           if (!t) throw new ProblemError(404, 'template_not_found', `Template ${request.body.template} não encontrado.`);
-          html = renderTemplate(t.html, t.css, request.body.data ?? {});
+          html = await deps.workers.renderTemplate(t.html, t.css, request.body.data ?? {});
           origem = { name: t.name, version: t.version };
         }
         if (Buffer.byteLength(html, 'utf8') > MAX_HTML_BYTES) {

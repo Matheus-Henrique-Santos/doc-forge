@@ -45,6 +45,12 @@ const esquema = z.object({
   RATE_LIMIT_BURST: z.coerce.number().int().min(0).max(100_000).default(0),
   /** Soma máxima dos arquivos de entrada de um POST /v1/pdf/merge ou /v1/images/to-pdf. */
   MERGE_MAX_TOTAL_MB: z.coerce.number().int().min(1).max(1000).default(100),
+  /** Threads que convertem imagens em PDF e aplicam templates, fora da thread que atende as requisições. */
+  WORKER_THREADS: z.coerce.number().int().min(1).max(16).default(2),
+  /** Tarefas esperando uma thread livre; passou disso → 503 workers_busy. */
+  WORKER_MAX_QUEUE: z.coerce.number().int().min(0).max(500).default(20),
+  /** Tempo máximo para aplicar um template aos dados; estourou → a thread é encerrada e o pedido recebe 422 template_timeout. */
+  TEMPLATE_TIMEOUT_MS: z.coerce.number().int().min(50).max(60_000).default(2000),
 });
 
 export type Config = z.infer<typeof esquema>;

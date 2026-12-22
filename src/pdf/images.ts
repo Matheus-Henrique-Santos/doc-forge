@@ -23,8 +23,8 @@ const PX_PARA_PT = 72 / 96;
 const MAX_LADO_PT = 14_400;
 
 /**
- * Pixels aceitos num PNG e na soma dos PNGs de um pedido. O PDF guarda o PNG decodificado, e isso acontece na
- * thread principal: 40 milhões cobrem um A4 digitalizado a 600 dpi. JPEG entra como está e não precisa de limite.
+ * Pixels aceitos num PNG e na soma dos PNGs de um pedido. O PDF guarda o PNG decodificado (numa thread de trabalho,
+ * mas ainda com memória e CPU do processo): 40 milhões cobrem um A4 digitalizado a 600 dpi. JPEG entra como está e não precisa de limite.
  */
 export const MAX_PNG_PIXELS = 40_000_000;
 export const MAX_PNG_PIXELS_TOTAL = 60_000_000;

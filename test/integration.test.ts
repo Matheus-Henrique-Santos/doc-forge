@@ -17,7 +17,7 @@ import { claimJob, processJob, runOnce, startBackground } from '../src/jobs.js';
 import { deliverDue, sign } from '../src/webhooks.js';
 import { createS3Storage } from '../src/storage.js';
 import { ProblemError } from '../src/problem.js';
-import { pngRuidoso } from './support/png.js';
+import { pngLiso, pngRuidoso } from './support/png.js';
 
 // RustFS: armazenamento S3-compatível (Apache-2.0); o mesmo do compose.
 const S3_IMAGE = 'rustfs/rustfs:1.0.7';
@@ -382,6 +382,29 @@ describe('templates versionados', () => {
     expect(x.body).not.toContain('<img');
   });
 
+  it('template que não termina a tempo → 422 template_timeout, e o pedido seguinte é atendido', async () => {
+    const curto = await buildApp({ ...deps, config: { ...config, TEMPLATE_TIMEOUT_MS: 200 } });
+    try {
+      const laco = '{{#each l}}{{#each @root.l}}{{#each @root.l}}<i>{{this}}</i>{{/each}}{{/each}}{{/each}}';
+      expect((await put(DEV_KEY, 'laco-sem-fim', { html: laco })).statusCode).toBe(201);
+      const mil = { l: Array.from({ length: 1000 }, (_, i) => i) };
+      const inicio = performance.now();
+      const previa = await curto.inject({ method: 'POST', url: '/v1/templates/laco-sem-fim/preview', headers: auth(DEV_KEY), payload: { data: mil } });
+      expect(previa.statusCode).toBe(422);
+      expect(previa.json()).toMatchObject({ code: 'template_timeout', timeoutMs: 200 });
+      const render = await curto.inject({ method: 'POST', url: '/v1/renders', headers: auth(DEV_KEY), payload: { template: 'laco-sem-fim', data: mil } });
+      expect(render.statusCode).toBe(422);
+      expect(render.json().code).toBe('template_timeout');
+      expect(performance.now() - inicio).toBeLessThan(3000);
+
+      const pequeno = await curto.inject({ method: 'POST', url: '/v1/renders', headers: auth(DEV_KEY), payload: { template: 'laco-sem-fim', data: { l: [1, 2] } } });
+      expect(pequeno.statusCode).toBe(201);
+      expect(pequeno.json()).toMatchObject({ pages: 1, template: { name: 'laco-sem-fim', version: 1 } });
+    } finally {
+      await curto.close();
+    }
+  });
+
   it('render por template grava nome e versão; variável faltando → 422', async () => {
     const v = (await put(DEV_KEY, 'recibo', RECIBO)).json().version;
     const r = await app.inject({
@@ -503,6 +526,29 @@ describe('imagens → PDF', () => {
     const { key: semEscopo } = await createClient(db, 'Só arquivos', ['files:write']);
     expect((await post(semEscopo, { files: [img] })).statusCode).toBe(403);
     expect((await post(DEV_KEY, { files: [img], margin: 500 })).statusCode).toBe(400);
+  });
+
+  it('/health segue respondendo rápido durante a conversão de um PNG de 35 MP', async () => {
+    const id = (await upload(DEV_KEY, pngLiso(7000, 5000), 'digitalizacao.png')).json().id;
+    let fim = false;
+    let pior = 0;
+    let respostas = 0;
+    const conversao = post(DEV_KEY, { files: [id], pageSize: 'A4' }).finally(() => {
+      fim = true;
+    });
+    while (!fim) {
+      const inicio = performance.now();
+      const saude = await app.inject({ method: 'GET', url: '/health' });
+      expect(saude.statusCode).toBe(200);
+      pior = Math.max(pior, performance.now() - inicio);
+      respostas++;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const r = await conversao;
+    expect(r.statusCode).toBe(201);
+    expect(r.json()).toMatchObject({ pages: 1 });
+    expect(respostas).toBeGreaterThan(3);
+    expect(pior).toBeLessThan(200);
   });
 });
 

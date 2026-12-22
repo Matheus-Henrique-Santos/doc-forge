@@ -3,18 +3,18 @@ import type { ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { PDFDocument } from 'pdf-lib';
 import { z } from 'zod';
 import { authenticate, requireScope } from '../auth.js';
-import type { Deps } from '../app.js';
+import type { AppDeps } from '../app.js';
 import { findFile, presentFile, saveFile, type FileRow } from '../files.js';
 import { safeFilename } from '../filetype.js';
 import { createGhostscriptCompressor } from '../pdf/compress.js';
-import { imagesToPdf, type ImageInput } from '../pdf/images.js';
+import type { ImageInput } from '../pdf/images.js';
 import { loadPdf, mergePdfs, splitPdf, stampPdf } from '../pdf/tools.js';
 import { ProblemError } from '../problem.js';
 
 const nomePdf = (nome: string | undefined, padrao: string) =>
   safeFilename(nome ? (nome.toLowerCase().endsWith('.pdf') ? nome : `${nome}.pdf`) : padrao, 'application/pdf');
 
-export function pdfRoutes(deps: Deps): FastifyPluginAsync {
+export function pdfRoutes(deps: AppDeps): FastifyPluginAsync {
   const { db, storage } = deps;
   const compressor = createGhostscriptCompressor({
     binary: deps.config.GHOSTSCRIPT_PATH,
@@ -187,7 +187,7 @@ export function pdfRoutes(deps: Deps): FastifyPluginAsync {
         }
         const imagens: ImageInput[] = [];
         for (const { linha, type } of linhas) imagens.push({ bytes: await storage.get(linha.storage_key), type, label: `O arquivo ${linha.id}` });
-        const { pdf, pages } = await imagesToPdf(imagens, { pageSize: request.body.pageSize, margin: request.body.margin });
+        const { pdf, pages } = await deps.workers.imagesToPdf(imagens, { pageSize: request.body.pageSize, margin: request.body.margin });
         const salvo = await saveFile(deps, request.client.id, pdf, 'application/pdf', nomePdf(request.body.filename, 'imagens.pdf'), {
           source: 'transform',
           pages,
