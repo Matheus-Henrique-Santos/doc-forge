@@ -1,5 +1,5 @@
 import type { Deps } from './app.js';
-import { presentFile, saveFile, sweepAllExpiredFiles, type FileRow } from './files.js';
+import { presentFile, saveFile, sweepAllExpiredFiles, sweepOrphanObjects, type FileRow } from './files.js';
 import { ProblemError } from './problem.js';
 import type { RenderOptions } from './render/renderer.js';
 import { deliverDue } from './webhooks.js';
@@ -44,6 +44,36 @@ export async function enqueueRender(deps: Deps, clientId: string, payload: Rende
     [clientId, JSON.stringify(payload)],
   );
   return rows[0]!;
+}
+
+/**
+ * Apaga o payload (HTML do documento) de até `lote` trabalhos terminados há mais de `dias`; status, arquivo, erro e
+ * datas ficam. SKIP LOCKED: duas instâncias varrendo juntas não disputam as mesmas linhas.
+ */
+export async function purgeJobPayloads(deps: Pick<Deps, 'db'>, dias: number, lote = 500): Promise<number> {
+  const { rowCount } = await deps.db.query(
+    `UPDATE jobs SET payload = '{}'::jsonb, payload_purged_at = now()
+      WHERE id IN (
+        SELECT id FROM jobs
+         WHERE status IN ('succeeded', 'failed') AND payload_purged_at IS NULL
+           AND finished_at < now() - make_interval(days => $1)
+         ORDER BY finished_at
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED)`,
+    [dias, lote],
+  );
+  return rowCount ?? 0;
+}
+
+/** Repete purgeJobPayloads em lotes até não sobrar nenhum (ou até `parar`). */
+export async function purgeAllJobPayloads(deps: Pick<Deps, 'db'>, dias: number, lote = 500, parar: () => boolean = () => false): Promise<number> {
+  let total = 0;
+  while (!parar()) {
+    const n = await purgeJobPayloads(deps, dias, lote);
+    total += n;
+    if (n < lote) break;
+  }
+  return total;
 }
 
 export async function findJob(deps: Pick<Deps, 'db'>, clientId: string, id: string): Promise<JobRow | undefined> {
@@ -189,7 +219,7 @@ export async function runOnce(deps: Deps, leaseMs: number): Promise<boolean> {
 
 /** Worker no próprio processo da API: consulta a fila e varre arquivos vencidos de tempos em tempos. */
 export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) => void): { stop(): Promise<void> } {
-  const { JOBS_POLL_MS, JOBS_LEASE_MS, RETENTION_SWEEP_MS } = deps.config;
+  const { JOBS_POLL_MS, JOBS_LEASE_MS, RETENTION_SWEEP_MS, JOB_PAYLOAD_RETENTION_DAYS, ORPHAN_SWEEP_MS, ORPHAN_MIN_AGE_HOURS } = deps.config;
   let parado = false;
   let ciclo: Promise<void> = Promise.resolve();
 
@@ -219,23 +249,53 @@ export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) =
   };
   ciclo = Promise.all([lacoJobs(), lacoWebhooks()]).then(() => undefined);
 
-  const varrer = async () => {
-    try {
-      const n = await sweepAllExpiredFiles(deps, 100, () => parado);
-      if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
-    } catch (erro) {
-      log('falha na varredura de retenção', erro);
-    }
+  // Cada varredura pula o disparo se a anterior ainda roda (listar um bucket grande pode passar do intervalo).
+  let varrendo: Promise<void> | null = null;
+  let varrendoOrfaos: Promise<void> | null = null;
+  const varrer = () => {
+    varrendo ??= (async () => {
+      try {
+        const n = await sweepAllExpiredFiles(deps, 100, () => parado);
+        if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
+      } catch (erro) {
+        log('falha na varredura de retenção', erro);
+      }
+      try {
+        const p = await purgeAllJobPayloads(deps, JOB_PAYLOAD_RETENTION_DAYS, 500, () => parado);
+        if (p) log(`retenção: payload de ${p} trabalho(s) antigo(s) apagado(s)`);
+      } catch (erro) {
+        log('falha ao apagar payloads antigos', erro);
+      }
+    })().finally(() => {
+      varrendo = null;
+    });
   };
-  void varrer();
-  const timer = setInterval(() => void varrer(), RETENTION_SWEEP_MS);
+  const varrerOrfaos = () => {
+    varrendoOrfaos ??= (async () => {
+      try {
+        const n = await sweepOrphanObjects(deps, { idadeMinimaMs: ORPHAN_MIN_AGE_HOURS * 3_600_000, parar: () => parado });
+        if (n) log(`armazenamento: ${n} objeto(s) sem registro apagado(s)`);
+      } catch (erro) {
+        log('falha na varredura de objetos órfãos', erro);
+      }
+    })().finally(() => {
+      varrendoOrfaos = null;
+    });
+  };
+  varrer();
+  varrerOrfaos();
+  const timer = setInterval(varrer, RETENTION_SWEEP_MS);
   timer.unref();
+  const timerOrfaos = setInterval(varrerOrfaos, ORPHAN_SWEEP_MS);
+  timerOrfaos.unref();
 
   return {
     async stop() {
       parado = true;
       clearInterval(timer);
-      await ciclo;
+      clearInterval(timerOrfaos);
+      // Espera as varreduras em curso (param no próximo lote) antes de quem chamou fechar o banco.
+      await Promise.all([ciclo, varrendo, varrendoOrfaos]);
     },
   };
 }

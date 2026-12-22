@@ -3,11 +3,17 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadBucketCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import type { Config } from './config.js';
+
+export interface StoredObject {
+  key: string;
+  lastModified: Date;
+}
 
 export interface Storage {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
@@ -16,6 +22,8 @@ export interface Storage {
   signedDownloadUrl(key: string, filename: string, ttlSeconds: number): Promise<string>;
   ping(): Promise<boolean>;
   ensureBucket(): Promise<void>;
+  /** Uma página (até 1.000) dos objetos do bucket; `next` continua a listagem, ausente na última página. */
+  list(next?: string): Promise<{ objects: StoredObject[]; next?: string }>;
 }
 
 export function createS3Storage(config: Config): Storage {
@@ -61,6 +69,13 @@ export function createS3Storage(config: Config): Storage {
       } catch {
         return false;
       }
+    },
+    async list(next) {
+      const r = await interno.send(new ListObjectsV2Command({ Bucket, MaxKeys: 1000, ContinuationToken: next }));
+      const objects = (r.Contents ?? [])
+        .filter((o): o is typeof o & { Key: string } => typeof o.Key === 'string')
+        .map((o) => ({ key: o.Key, lastModified: o.LastModified ?? new Date() }));
+      return r.IsTruncated && r.NextContinuationToken ? { objects, next: r.NextContinuationToken } : { objects };
     },
     async ensureBucket() {
       try {
