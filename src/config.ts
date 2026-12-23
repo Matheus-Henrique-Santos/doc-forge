@@ -60,6 +60,10 @@ const esquema = z.object({
   WORKER_MAX_QUEUE: z.coerce.number().int().min(0).max(500).default(20),
   /** Tempo máximo para aplicar um template aos dados; estourou → a thread é encerrada e o pedido recebe 422 template_timeout. */
   TEMPLATE_TIMEOUT_MS: z.coerce.number().int().min(50).max(60_000).default(2000),
+  /** Teto do heap de cada thread de trabalho; estourou → a thread é trocada e o pedido recebe 422 worker_out_of_memory. */
+  WORKER_MAX_MEMORY_MB: z.coerce.number().int().min(64).max(8192).default(512),
+  /** Tempo máximo esperando uma thread livre; passou disso → 503 workers_busy. */
+  WORKER_QUEUE_TIMEOUT_MS: z.coerce.number().int().min(100).max(600_000).default(30_000),
 });
 
 export type Config = z.infer<typeof esquema>;

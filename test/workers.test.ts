@@ -94,6 +94,33 @@ describe('threads de trabalho', () => {
     expect(await naFila).toBe('1');
   });
 
+  it('tarefa que estoura o heap da thread volta 422 worker_out_of_memory e a próxima roda numa thread nova', async () => {
+    const p = pool({ threads: 1, maxMemoryMb: 64, templateTimeoutMs: 30_000 });
+    // 2.000 × 2.000 = 4 milhões de pedaços de texto: muito além de 64 MB de heap, e bem antes do tempo-limite.
+    const gigante = '{{#each l}}{{#each @root.l}}{{this}}-xxxxxxxxxxxxxxxx{{/each}}{{/each}}';
+    const dados = { l: Array.from({ length: 2000 }, (_, i) => i) };
+    const estouro = p.renderTemplate(gigante, '', dados).catch((e: unknown) => e);
+    // Na fila atrás da que vai morrer: roda na thread que substitui a perdida.
+    const depois = p.renderTemplate('{{a}}', '', { a: 'depois' });
+    const erro = await estouro;
+    expect(await depois).toBe('depois');
+    expect(erro).toBeInstanceOf(ProblemError);
+    expect(erro).toMatchObject({ status: 422, code: 'worker_out_of_memory', extra: { maxMemoryMb: 64 } });
+    expect(await p.renderTemplate('<b>{{upper x}}</b>', '', { x: 'ok' })).toBe('<b>OK</b>');
+  });
+
+  it('tarefa que espera thread livre além do prazo sai da fila com 503 e nunca chega a rodar', async () => {
+    const p = pool({ threads: 1, templateTimeoutMs: 1500, queueTimeoutMs: 200 });
+    const rodando = p.renderTemplate(LACO, '', mil).catch((e: unknown) => e);
+    const inicio = performance.now();
+    const erro = await p.renderTemplate('{{a}}', '', { a: 1 }).catch((e: unknown) => e);
+    expect(performance.now() - inicio).toBeLessThan(1000);
+    expect(erro).toMatchObject({ status: 503, code: 'workers_busy', extra: { retryAfterSeconds: 2, queueTimeoutMs: 200 } });
+    expect(await rodando).toMatchObject({ code: 'template_timeout' });
+    // A que saiu por prazo não ocupou a thread: a próxima roda logo depois do laço.
+    expect(await p.renderTemplate('{{a}}', '', { a: 'livre' })).toBe('livre');
+  });
+
   it('close() recusa tarefas novas na hora e espera as que estão rodando ou na fila', async () => {
     const p = createWorkerPool({ threads: 2, maxQueue: 10, templateTimeoutMs: 2000 });
     const imagem = { bytes: pngLiso(4000, 3000), type: 'image/png' as const, label: 'A foto' };
