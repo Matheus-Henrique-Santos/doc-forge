@@ -69,7 +69,13 @@ export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } =
     rateLimiter: depsEntrada.rateLimiter ?? createRateLimiter({ perMinute: config.RATE_LIMIT_PER_MINUTE, burst: config.RATE_LIMIT_BURST }),
     workers:
       depsEntrada.workers ??
-      createWorkerPool({ threads: config.WORKER_THREADS, maxQueue: config.WORKER_MAX_QUEUE, templateTimeoutMs: config.TEMPLATE_TIMEOUT_MS }),
+      createWorkerPool({
+        threads: config.WORKER_THREADS,
+        maxQueue: config.WORKER_MAX_QUEUE,
+        templateTimeoutMs: config.TEMPLATE_TIMEOUT_MS,
+        maxMemoryMb: config.WORKER_MAX_MEMORY_MB,
+        queueTimeoutMs: config.WORKER_QUEUE_TIMEOUT_MS,
+      }),
   };
   const app = Fastify({
     logger: opcoes.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,

@@ -20,7 +20,7 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | Tipo de arquivo | Conferido pelo conteúdo (magic bytes), não pelo nome | `nota.pdf` com HTML dentro é recusado (415) |
 | HTML → PDF | Chromium headless via Playwright | CSS moderno (grid, flex, fontes) igual ao navegador, o que o dompdf não faz |
 | Isolamento do render | JavaScript desligado, rede bloqueada, timeout, limite de páginas e de concorrência | HTML de terceiro não consegue buscar URLs internas (SSRF) nem travar o serviço |
-| Trabalho pesado em CPU | Imagens → PDF e aplicação de templates em `worker_threads` (`WORKER_THREADS`, padrão 2; fila `WORKER_MAX_QUEUE`, padrão 20) | Um PNG de 35 MP ou um template pesado não trava as outras requisições nem o `/health` |
+| Trabalho pesado em CPU | Imagens → PDF e aplicação de templates em `worker_threads` (`WORKER_THREADS`, padrão 2; fila `WORKER_MAX_QUEUE`, padrão 20, com espera máxima `WORKER_QUEUE_TIMEOUT_MS`, padrão 30 s; heap de cada thread `WORKER_MAX_MEMORY_MB`, padrão 512) | Um PNG de 35 MP ou um template pesado não trava as outras requisições nem o `/health` |
 | Erros | `application/problem+json` (RFC 9457) com `code` estável | Cliente trata por código, não por texto |
 | Testes | Vitest + Testcontainers (PostgreSQL e RustFS reais) | Testa o que roda em produção, sem mocks de banco |
 
@@ -170,6 +170,7 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 422 | `too_many_pages`, `render_timeout` | Documento acima do limite de páginas ou do tempo de render | Dividir o documento ou simplificar o HTML |
 | 422 | `invalid_template`, `missing_variable`, `invalid_helper_argument` | Handlebars com erro, variável usada sem valor, argumento de helper inválido | Corrigir o template ou os `data` |
 | 422 | `template_timeout` | Aplicar o template aos dados passou de `TEMPLATE_TIMEOUT_MS` (`timeoutMs`) | Evitar `{{#each}}` aninhado sobre listas grandes ou enviar menos dados |
+| 422 | `worker_out_of_memory` | Processar o pedido passou do heap da thread, `WORKER_MAX_MEMORY_MB` (`maxMemoryMb`); a thread é trocada e os outros pedidos seguem | Enviar menos dados ou dividir o pedido |
 | 422 | `not_a_pdf`, `encrypted_pdf`, `invalid_range`, `unsupported_characters` | Operação de PDF sobre arquivo errado, protegido, intervalo fora das páginas, carimbo com emoji | Ajustar o arquivo ou os parâmetros |
 | 422 | `not_an_image`, `invalid_image` | Imagens → PDF com arquivo que não é imagem ou está corrompido | Enviar PNG/JPEG válido |
 | 422 | `compress_failed`, `compress_timeout` | Ghostscript não conseguiu ou passou de `COMPRESS_TIMEOUT_MS` | Usar o original |
@@ -177,7 +178,7 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 422 | `invalid_margins` | As margens não deixam espaço para o conteúdo | Diminuir as margens |
 | 422 | `webhook_url_not_allowed`, `insecure_webhook_url` | Webhook para rede privada ou sem `https` em produção | Usar URL pública `https` |
 | 429 | `rate_limited` | Cliente passou da cota (`RATE_LIMIT_PER_MINUTE`, padrão 600/min); cabeçalho `Retry-After` e `retryAfterSeconds` | Esperar os segundos indicados |
-| 503 | `renderer_busy`, `compressor_busy`, `workers_busy` | Fila de render, compressão ou das threads de trabalho cheia (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |
+| 503 | `renderer_busy`, `compressor_busy`, `workers_busy` | Fila de render, compressão ou das threads de trabalho cheia, ou espera por thread acima de `WORKER_QUEUE_TIMEOUT_MS` (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |
 | 503 | `shutting_down` | O processo está encerrando (`retryAfterSeconds`) | Tentar de novo em instantes |
 | 503 | `compressor_unavailable` | Ghostscript ausente no servidor | Avisar o operador |
 | 500 | `internal_error` | Falha inesperada (detalhe só no log) | Tentar de novo; persistindo, avisar o operador |

@@ -10,6 +10,10 @@ export interface WorkerPoolOptions {
   maxQueue: number;
   /** Tempo máximo para aplicar um template; estourou → a thread é encerrada e o pedido recebe template_timeout. */
   templateTimeoutMs: number;
+  /** Teto do heap de cada thread (MB). Estourou → a thread morre, é trocada, e a tarefa recebe 422 worker_out_of_memory. */
+  maxMemoryMb?: number;
+  /** Tempo máximo esperando uma thread livre; passou disso → a tarefa sai da fila com 503 workers_busy. */
+  queueTimeoutMs?: number;
 }
 
 export interface WorkerPool {
@@ -42,6 +46,8 @@ interface Pendente {
   aoEstourar: (() => ProblemError) | null;
   resolve: (valor: unknown) => void;
   reject: (erro: Error) => void;
+  /** Prazo de espera na fila; desligado quando a tarefa ganha uma thread. */
+  espera: NodeJS.Timeout | null;
 }
 
 interface Trabalhador {
@@ -54,6 +60,8 @@ interface Trabalhador {
 const comoBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
 export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
+  const maxMemoryMb = opcoes.maxMemoryMb ?? 512;
+  const queueTimeoutMs = opcoes.queueTimeoutMs ?? 30_000;
   const todos = new Set<Trabalhador>();
   const livres: Trabalhador[] = [];
   const fila: Pendente[] = [];
@@ -78,7 +86,7 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
   }
 
   function criar(): Trabalhador {
-    const worker = new Worker(ENTRADA, { execArgv: EXEC_ARGV });
+    const worker = new Worker(ENTRADA, { execArgv: EXEC_ARGV, resourceLimits: { maxOldGenerationSizeMb: maxMemoryMb } });
     const t: Trabalhador = { worker, atual: null, timer: null, pronto: false };
     worker.on('message', (r: Resposta) => {
       if ('pronto' in r) {
@@ -94,7 +102,20 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
         bombear();
       }
     });
-    worker.on('error', (erro) => entregar(t, { erro }));
+    // Sem memória a thread não volta: o 'exit' que vem em seguida a tira do conjunto e a fila segue numa nova.
+    worker.on('error', (erro: NodeJS.ErrnoException) =>
+      entregar(t, {
+        erro:
+          erro.code === 'ERR_WORKER_OUT_OF_MEMORY'
+            ? new ProblemError(
+                422,
+                'worker_out_of_memory',
+                `Processar o documento precisou de mais de ${maxMemoryMb} MB de memória. Envie menos dados ou divida o pedido.`,
+                { maxMemoryMb },
+              )
+            : erro,
+      }),
+    );
     // Resposta que não pôde ser lida: a tarefa falha, e a thread continua servindo as próximas.
     worker.on('messageerror', (erro) => {
       entregar(t, { erro });
@@ -115,6 +136,8 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
   }
 
   function despachar(p: Pendente): void {
+    if (p.espera) clearTimeout(p.espera);
+    p.espera = null;
     let t: Trabalhador;
     try {
       t = livres.pop() ?? criar();
@@ -160,8 +183,25 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
     }
     abertas++;
     return new Promise<T>((resolve, reject) => {
-      fila.push({ tarefa, timeoutMs, aoEstourar, resolve: resolve as (v: unknown) => void, reject });
+      const p: Pendente = { tarefa, timeoutMs, aoEstourar, resolve: resolve as (v: unknown) => void, reject, espera: null };
+      fila.push(p);
       bombear();
+      if (!fila.includes(p)) return;
+      // Esperou demais por uma thread: sai da fila sem nunca ocupar uma, e o cliente tenta de novo depois.
+      p.espera = setTimeout(() => {
+        const i = fila.indexOf(p);
+        if (i < 0) return;
+        fila.splice(i, 1);
+        p.espera = null;
+        p.reject(
+          new ProblemError(503, 'workers_busy', `Nenhuma thread de trabalho ficou livre em ${(queueTimeoutMs / 1000).toLocaleString('pt-BR')} s. Tente de novo em instantes.`, {
+            retryAfterSeconds: 2,
+            queueTimeoutMs,
+          }),
+        );
+        terminou();
+      }, queueTimeoutMs);
+      p.espera.unref();
     });
   }
 
