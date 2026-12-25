@@ -231,6 +231,9 @@ describe('rastreio W3C', () => {
     };
     const espiao = await buildApp({ ...deps, metrics: createMetrics(), workers: falso });
     try {
+      expect([200, 201]).toContain(
+        (await espiao.inject({ method: 'PUT', url: '/v1/templates/recibo', headers: auth(), payload: { html: '<p>{{n}}</p>' } })).statusCode,
+      );
       const h = auth({ traceparent: PAI });
       const fronteira = '----df';
       const up = await espiao.inject({
@@ -309,6 +312,36 @@ describe('rastreio W3C', () => {
     const vencidos = await db.query("SELECT count(*)::int AS n FROM files WHERE expires_at <= now() AND source = 'render'");
     expect(vencidos.rows[0].n).toBeGreaterThanOrEqual(1);
     await db.query("UPDATE jobs SET status = 'failed', finished_at = now() WHERE id = $1", [job!.id]);
+  });
+
+  it('resultado gravado mas resposta perdida: conta como concluído e não vence o PDF', async () => {
+    const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth({ traceparent: PAI }), payload: { html: '<p>w</p>', async: true } });
+    const job = await claimJob(deps, 60_000);
+    expect(job?.id).toBe(r.json().id);
+    let falhar = true;
+    const instavel = {
+      query: async (texto: string, params?: unknown[]) => {
+        const resultado = await db.query(texto, params);
+        if (falhar && typeof texto === 'string' && texto.includes('WITH j AS') && params?.[1] === 'succeeded') {
+          falhar = false;
+          throw new Error('Connection terminated unexpectedly');
+        }
+        return resultado;
+      },
+    } as unknown as Db;
+    linhas.length = 0;
+    const antes = await valor('docforge_jobs_total', { kind: 'render', result: 'succeeded' });
+    expect(await processJob({ ...deps, db: instavel }, job!)).toBe(true);
+    expect(falhar).toBe(false);
+    expect(await valor('docforge_jobs_total', { kind: 'render', result: 'succeeded' })).toBe(antes + 1);
+    expect(linhas.find((l) => l['msg'] === 'trabalho concluído')).toMatchObject({ trace_id: PAI_TRACE, job_id: job!.id });
+    expect(linhas.some((l) => String(l['msg']).includes('outro worker'))).toBe(false);
+    const { rows } = await db.query<{ status: string; vivo: boolean }>(
+      'SELECT j.status, f.expires_at > now() AS vivo FROM jobs j JOIN files f ON f.id = j.file_id WHERE j.id = $1',
+      [job!.id],
+    );
+    expect(rows[0]).toEqual({ status: 'succeeded', vivo: true });
+    await db.query("DELETE FROM webhook_deliveries WHERE status = 'pending'");
   });
 
   it('trabalho pego por outro worker conta lease_lost e não loga como concluído', async () => {

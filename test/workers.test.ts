@@ -177,6 +177,9 @@ describe('rastreio e métricas das threads', () => {
     const log: Logger = { info: explode, warn: explode, error: explode, child: () => log };
     const p = createWorkerPool({ threads: 1, maxQueue: 10, templateTimeoutMs: 200, log });
     await expect(p.renderTemplate(LACO, '', mil)).rejects.toMatchObject({ code: 'template_timeout' });
+    // Erro inesperado dentro da thread (o log dele também lança).
+    const quebrada = { bytes: undefined as unknown as Buffer, type: 'image/png' as const, label: 'quebrada' };
+    await expect(p.imagesToPdf([quebrada], { pageSize: 'A4', margin: 0 })).rejects.toThrow();
     await p.close();
   });
 

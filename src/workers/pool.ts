@@ -138,7 +138,11 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
       else {
         // Erro inesperado dentro da thread: a pilha vem junto e vai para o log com o trace_id da tarefa.
         const erro = Object.assign(new Error(r.mensagem), r.pilha ? { stack: r.pilha } : {});
-        if (t.atual) opcoes.log?.error({ ...logBindings(t.atual.trecho), task: t.atual.tarefa.tipo, err: erro }, 'falha na thread de trabalho');
+        try {
+          if (t.atual) opcoes.log?.error({ ...logBindings(t.atual.trecho), task: t.atual.tarefa.tipo, err: erro }, 'falha na thread de trabalho');
+        } catch {
+          // Logger com problema nunca deixa a tarefa sem resposta.
+        }
         entregar(t, { erro }, false);
       }
       if (todos.has(t)) {

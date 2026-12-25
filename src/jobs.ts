@@ -164,7 +164,11 @@ export async function failExhaustedLeases(deps: Pick<Deps, 'db' | 'metrics' | 'l
         WHERE id IN (SELECT id FROM jobs WHERE status = 'running' AND locked_until < now() AND attempts >= $1
                       FOR UPDATE SKIP LOCKED)
         RETURNING id, client_id, kind, status, file_id, error, finished_at, attempts, traceparent),
-     w AS (${agendarWebhooks("'render.failed'::text")})
+     w AS (${agendarWebhooks(
+       "'render.failed'::text",
+       // Trabalho sem rastreio gravado: o mesmo trace_id derivado do id que o log usa (jobTrace).
+       "COALESCE(j.traceparent, '00-' || replace(j.id::text, '-', '') || '-1111111111111111-01')",
+     )})
      SELECT id, kind, attempts, traceparent FROM j`,
     [MAX_ATTEMPTS],
   );
@@ -257,15 +261,30 @@ export async function processJob(deps: Deps, job: JobRow): Promise<boolean> {
   try {
     dono = await concluir(deps, job, { status: 'succeeded', fileId: arquivo.id }, trecho);
   } catch (erro) {
-    // PDF gerado, mas o resultado não foi gravado (ex.: conexão caiu): o arquivo vence agora (sem dono, a retenção
-    // apaga) e o trabalho segue a regra de erro inesperado, em vez de esperar a lease vencer sem deixar rastro.
-    await deps.db.query('UPDATE files SET expires_at = now() WHERE id = $1', [arquivo.id]).catch(() => undefined);
+    // Erro ambíguo (ex.: a conexão caiu): a instrução pode ter sido gravada antes de a resposta se perder. Relê o job:
+    // concluído com este arquivo = sucesso de verdade (o webhook já saiu com ele). Senão o PDF sem dono vence e o
+    // trabalho segue a regra de erro inesperado, em vez de esperar a lease vencer sem deixar rastro.
+    const { rows } = await deps.db
+      .query<{ status: string; file_id: string | null }>('SELECT status, file_id FROM jobs WHERE id = $1', [job.id])
+      .catch(() => ({ rows: [] as Array<{ status: string; file_id: string | null }> }));
+    if (rows[0]?.status === 'succeeded' && rows[0].file_id === arquivo.id) {
+      log?.info({ duration_ms: Math.round(performance.now() - inicio), pages: arquivo.pages, err: erro }, 'trabalho concluído');
+      return medir('succeeded', 'succeeded', true);
+    }
+    await vencerSemDono(deps, arquivo.id);
     return falhou(erro);
   }
   // Outro worker assumiu: o arquivo gerado aqui não é referenciado por ninguém; vence agora e a varredura de retenção apaga.
-  if (!dono) await deps.db.query('UPDATE files SET expires_at = now() WHERE id = $1', [arquivo.id]).catch(() => undefined);
+  if (!dono) await vencerSemDono(deps, arquivo.id);
   else log?.info({ duration_ms: Math.round(performance.now() - inicio), pages: arquivo.pages }, 'trabalho concluído');
   return medir('succeeded', 'succeeded', dono);
+}
+
+/** Vence um PDF gerado por uma tentativa descartada, só se nenhum trabalho apontar para ele. */
+async function vencerSemDono(deps: Pick<Deps, 'db'>, fileId: string): Promise<void> {
+  await deps.db
+    .query('UPDATE files SET expires_at = now() WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM jobs WHERE file_id = $1)', [fileId])
+    .catch(() => undefined);
 }
 
 /** Processa um trabalho, se houver. Devolve true se processou (útil para drenar a fila nos testes). */
