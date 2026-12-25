@@ -181,7 +181,33 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 | 503 | `renderer_busy`, `compressor_busy`, `workers_busy` | Fila de render, compressão ou das threads de trabalho cheia, ou espera por thread acima de `WORKER_QUEUE_TIMEOUT_MS` (`retryAfterSeconds`) | Tentar de novo em instantes (ou usar `async: true`) |
 | 503 | `shutting_down` | O processo está encerrando (`retryAfterSeconds`) | Tentar de novo em instantes |
 | 503 | `compressor_unavailable` | Ghostscript ausente no servidor | Avisar o operador |
-| 500 | `internal_error` | Falha inesperada (detalhe só no log) | Tentar de novo; persistindo, avisar o operador |
+| 500 | `internal_error` | Falha inesperada (detalhe só no log; o corpo traz `trace_id` para achar a linha) | Tentar de novo; persistindo, avisar o operador com o `trace_id` |
+
+## Observabilidade
+
+- **Rastreio W3C**: toda requisição aceita o cabeçalho [`traceparent`](https://www.w3.org/TR/trace-context/) (inválido ou ausente → rastreio novo) e abre um trecho próprio. Todas as linhas de log da requisição (JSON do pino) trazem `trace_id` e `span_id`. O render assíncrono guarda o rastreio em `jobs.traceparent`; cada tentativa do worker é um trecho filho e gera a linha `trabalho concluído` / `trabalho falhou` / `trabalho volta para a fila` com o mesmo `trace_id`. Template e imagens → PDF rodam nas threads de trabalho com o trecho do pedido: tarefa cortada por tempo ou memória vira o aviso `tarefa da thread de trabalho interrompida`, e erro inesperado dentro da thread sai como `falha na thread de trabalho` com a pilha. Cada tentativa de webhook é outro trecho filho, vai no cabeçalho `traceparent` e gera `webhook entregue` / `falha ao entregar webhook` (sem URL nem segredo). Um 500 devolve `trace_id` no corpo. O `tracestate` ainda não é repassado.
+- **Métricas Prometheus**: `GET /metrics` num listener separado, ligado por `METRICS_ADDR` (`:9464`, `127.0.0.1:9464`; vazio = desligado). No compose ele fica em `:9464` só na rede interna, sem porta publicada; a API pública responde 404 em `/metrics`. Séries:
+
+| Métrica | Rótulos | O que mede |
+|---|---|---|
+| `docforge_jobs_total` | `kind` (render), `result` (succeeded, retry, lease_lost, lease_expired ou o `code` do erro, ex.: `render_timeout`) | Tentativas de trabalho da fila por resultado |
+| `docforge_job_duration_seconds` | `kind`, `outcome` (succeeded, failed, retry, lease_lost) | Duração de cada tentativa |
+| `docforge_job_queue` | `state` (due, scheduled, running) | Trabalhos no banco (cache de 5 s, prazo de 1,5 s). Toda réplica vê o mesmo valor: use `max`, não `sum` |
+| `docforge_job_queue_oldest_due_seconds`, `docforge_queue_up` | — | Espera do trabalho vencido mais antigo; 0 se a leitura das filas falhou |
+| `docforge_webhook_queue` | `state` (due, scheduled) | Entregas de webhook pendentes no banco |
+| `docforge_worker_threads` | `state` (busy, idle, max) | Threads de trabalho deste processo |
+| `docforge_worker_queue` | — | Tarefas esperando thread livre (acima de `WORKER_MAX_QUEUE` → 503 `workers_busy`) |
+| `docforge_worker_tasks_total`, `docforge_worker_task_duration_seconds` | `task` (imagesToPdf, renderTemplate), `result` (ok, error ou o `code`, ex.: `template_timeout`) | Tarefas das threads |
+| `docforge_http_request_duration_seconds` | `method`, `route` (modelo, ex.: `/v1/jobs/:id`; sem rota = `other`), `status_code` | Latência por rota |
+| `docforge_webhook_delivery_attempts_total`, `docforge_webhook_delivery_duration_seconds` | `event`, `result` (delivered, retry, failed) | Tentativas de entrega |
+| `docforge_webhook_deliveries_in_flight` | — | Entregas em andamento no processo |
+| `docforge_process_*`, `docforge_nodejs_*` | — | CPU, memória, event loop e GC do processo |
+
+Nenhum rótulo leva id de cliente, chave, arquivo, trabalho, template ou dado pessoal.
+
+```bash
+docker compose exec api node -e "fetch('http://127.0.0.1:9464/metrics').then((r) => r.text()).then(console.log)"
+```
 
 ## SDKs
 
@@ -275,6 +301,7 @@ A pasta `validacao/<data>/` (fora do Git) guarda `relatorio.md`, `resultado.json
 - [x] **F2** — webhooks assinados (HMAC) com novas tentativas e histórico de entregas
 - [x] **G1** — OpenAPI 3.1 e Swagger UI
 - [x] **G2** — SDKs (Laravel e TypeScript)
+- [x] **G3** — rastreio W3C (`traceparent` no log, no trabalho, nas threads e no webhook) e métricas Prometheus em listener separado
 - [ ] **H** — revisão de ponta a ponta
 
 ## Licença

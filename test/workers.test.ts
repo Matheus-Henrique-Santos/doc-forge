@@ -1,7 +1,9 @@
 import { setImmediate as imediato, setTimeout as espera } from 'node:timers/promises';
 import { PDFDocument } from 'pdf-lib';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createMetrics } from '../src/metrics.js';
 import { ProblemError } from '../src/problem.js';
+import type { Logger } from '../src/tracing.js';
 import { createWorkerPool, type WorkerPool } from '../src/workers/pool.js';
 import { pngLiso } from './support/png.js';
 
@@ -137,5 +139,74 @@ describe('threads de trabalho', () => {
     expect(terminou).toBe(true);
     expect(await naFila).toBe('na fila');
     expect((await conversao).pages).toBe(1);
+  });
+});
+
+describe('rastreio e métricas das threads', () => {
+  const PAI = { traceId: '4bf92f3577b34da6a3ce929d0e0e4736', spanId: '00f067aa0ba902b7', sampled: true };
+
+  function registrador() {
+    const linhas: Array<Record<string, unknown>> = [];
+    const gravar = (level: string) => (obj: object, msg: string) => linhas.push({ level, ...obj, msg });
+    const log: Logger = { info: gravar('info'), warn: gravar('warn'), error: gravar('error'), child: () => log };
+    return { linhas, log };
+  }
+
+  it('erro inesperado dentro da thread vai para o log com a pilha e o trace_id do pedido', async () => {
+    const saida: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    const espiao = vi.spyOn(process.stderr, 'write').mockImplementation(((pedaco: string | Uint8Array, ...resto: never[]) => {
+      saida.push(String(pedaco));
+      return original(pedaco, ...resto);
+    }) as typeof process.stderr.write);
+    try {
+      const p = pool();
+      // bytes ausente: TypeError dentro da thread, não um erro de dados previsto.
+      const imagem = { bytes: undefined as unknown as Buffer, type: 'image/png' as const, label: 'quebrada' };
+      await expect(p.imagesToPdf([imagem], { pageSize: 'A4', margin: 0 }, { trace: PAI })).rejects.not.toBeInstanceOf(ProblemError);
+      await vi.waitFor(() => expect(saida.join('')).toContain('falha na thread de trabalho'), { timeout: 2000 });
+    } finally {
+      espiao.mockRestore();
+    }
+    const linha = JSON.parse(saida.join('').split('\n').find((l) => l.includes('falha na thread de trabalho'))!);
+    expect(linha).toMatchObject({ level: 50, trace_id: PAI.traceId, task: 'imagesToPdf' });
+    expect(linha.span_id).toMatch(/^[0-9a-f]{16}$/);
+    expect(linha.span_id).not.toBe(PAI.spanId);
+    expect(linha.err.stack).toContain('TypeError');
+  });
+
+  it('template cortado pelo tempo vira aviso com o trace_id e conta na métrica', async () => {
+    const { linhas, log } = registrador();
+    const metrics = createMetrics();
+    const p = pool({ templateTimeoutMs: 200, metrics, log });
+    await expect(p.renderTemplate(LACO, '', mil, { trace: PAI })).rejects.toMatchObject({ code: 'template_timeout' });
+    expect(await p.renderTemplate('{{a}}', '', { a: 'ok' }, { trace: PAI })).toBe('ok');
+    expect(linhas).toHaveLength(1);
+    expect(linhas[0]).toMatchObject({ level: 'warn', trace_id: PAI.traceId, task: 'renderTemplate', result: 'template_timeout' });
+    const corpo = await metrics.registry.metrics();
+    expect(corpo).toMatch(/^docforge_worker_tasks_total\{task="renderTemplate",result="template_timeout"\} 1/m);
+    expect(corpo).toMatch(/^docforge_worker_tasks_total\{task="renderTemplate",result="ok"\} 1/m);
+    expect(corpo).toMatch(/^docforge_worker_task_duration_seconds_count\{task="renderTemplate"\} 2/m);
+  });
+
+  it('erro de dados da thread conta pelo code e não vira aviso', async () => {
+    const { linhas, log } = registrador();
+    const metrics = createMetrics();
+    const p = pool({ metrics, log });
+    await expect(p.renderTemplate('{{falta}}', '', {})).rejects.toMatchObject({ code: 'missing_variable' });
+    expect(linhas).toHaveLength(0);
+    expect(await metrics.registry.metrics()).toMatch(/^docforge_worker_tasks_total\{task="renderTemplate",result="missing_variable"\} 1/m);
+  });
+
+  it('stats mostra threads ocupadas e tarefas na fila', async () => {
+    const p = pool({ threads: 1, templateTimeoutMs: 300 });
+    expect(p.stats()).toEqual({ busy: 0, idle: 0, queued: 0, max: 1 });
+    const laco = p.renderTemplate(LACO, '', mil).catch(() => undefined);
+    const naFila = p.renderTemplate('{{a}}', '', { a: 1 });
+    expect(p.stats()).toMatchObject({ busy: 1, queued: 1 });
+    await laco;
+    await naFila;
+    await espera(20);
+    expect(p.stats()).toMatchObject({ busy: 0, queued: 0 });
   });
 });

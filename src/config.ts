@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseMetricsAddr } from './metrics.js';
 
 const booleano = z
   .enum(['true', 'false', '1', '0', ''])
@@ -64,6 +65,19 @@ const esquema = z.object({
   WORKER_MAX_MEMORY_MB: z.coerce.number().int().min(64).max(8192).default(512),
   /** Tempo máximo esperando uma thread livre; passou disso → 503 workers_busy. */
   WORKER_QUEUE_TIMEOUT_MS: z.coerce.number().int().min(100).max(600_000).default(30_000),
+  /** GET /metrics (Prometheus) num listener à parte, ex.: ":9464". Vazio = desligado. */
+  METRICS_ADDR: z
+    .string()
+    .default('')
+    .refine((v) => {
+      if (v === '') return true;
+      try {
+        parseMetricsAddr(v);
+        return true;
+      } catch {
+        return false;
+      }
+    }, 'use [host]:porta, ex.: :9464 ou 127.0.0.1:9464'),
 });
 
 export type Config = z.infer<typeof esquema>;

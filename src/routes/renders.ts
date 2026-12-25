@@ -66,7 +66,7 @@ export function rendersRoutes(deps: AppDeps): FastifyPluginAsync {
         if (request.body.template) {
           const t = await findTemplate(deps.db, request.client.id, request.body.template, request.body.version);
           if (!t) throw new ProblemError(404, 'template_not_found', `Template ${request.body.template} não encontrado.`);
-          html = await deps.workers.renderTemplate(t.html, t.css, request.body.data ?? {});
+          html = await deps.workers.renderTemplate(t.html, t.css, request.body.data ?? {}, { trace: request.trace });
           origem = { name: t.name, version: t.version };
         }
         if (Buffer.byteLength(html, 'utf8') > MAX_HTML_BYTES) {
@@ -77,7 +77,7 @@ export function rendersRoutes(deps: AppDeps): FastifyPluginAsync {
         const pedido = { html, options, filename: nome, template: origem };
         if (request.body.async) {
           // Erros de dados (template, variável, tamanho) já saíram acima; o worker só gera e guarda.
-          const job = await enqueueRender(deps, request.client.id, pedido);
+          const job = await enqueueRender(deps, request.client.id, pedido, request.trace);
           return reply.code(202).header('location', `/v1/jobs/${job.id}`).send(await presentJob(deps, job));
         }
         const linha = await renderAndSave(deps, request.client.id, pedido);

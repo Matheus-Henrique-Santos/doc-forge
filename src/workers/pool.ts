@@ -1,6 +1,8 @@
 import { Worker } from 'node:worker_threads';
 import type { ImageInput, PageSize } from '../pdf/images.js';
+import type { Metrics, WorkerStats } from '../metrics.js';
 import { ProblemError } from '../problem.js';
+import { childSpan, formatTraceparent, logBindings, type Logger, type Trace } from '../tracing.js';
 import type { Resposta, Tarefa } from './tarefas.js';
 
 export interface WorkerPoolOptions {
@@ -14,11 +16,22 @@ export interface WorkerPoolOptions {
   maxMemoryMb?: number;
   /** Tempo máximo esperando uma thread livre; passou disso → a tarefa sai da fila com 503 workers_busy. */
   queueTimeoutMs?: number;
+  /** Tarefas por resultado, duração, threads ocupadas e fila em docforge_worker_*. */
+  metrics?: Metrics;
+  /** Tarefa interrompida (tempo, memória, thread que caiu) vira uma linha de aviso com o trace_id do pedido. */
+  log?: Logger;
+}
+
+/** Rastreio do pedido que gerou a tarefa: a tarefa abre um trecho filho dele, que vai junto para a thread. */
+export interface TaskContext {
+  trace?: Trace | undefined;
 }
 
 export interface WorkerPool {
-  imagesToPdf(imagens: ImageInput[], opcoes: { pageSize: PageSize; margin: number }): Promise<{ pdf: Buffer; pages: number }>;
-  renderTemplate(html: string, css: string, dados: unknown): Promise<string>;
+  imagesToPdf(imagens: ImageInput[], opcoes: { pageSize: PageSize; margin: number }, contexto?: TaskContext): Promise<{ pdf: Buffer; pages: number }>;
+  renderTemplate(html: string, css: string, dados: unknown, contexto?: TaskContext): Promise<string>;
+  /** Threads ocupadas/livres e tarefas esperando, para as métricas. */
+  stats(): WorkerStats;
   /** Para de aceitar tarefas, espera as que estão na fila e rodando e encerra as threads. */
   close(): Promise<void>;
 }
@@ -42,6 +55,8 @@ const EXEC_ARGV = DO_FONTE
 
 interface Pendente {
   tarefa: Tarefa;
+  trecho: Trace;
+  desde: number;
   timeoutMs: number | null;
   aoEstourar: (() => ProblemError) | null;
   resolve: (valor: unknown) => void;
@@ -74,15 +89,32 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
     if (abertas === 0) for (const avisar of aoEsvaziar.splice(0)) avisar();
   }
 
-  function entregar(t: Trabalhador, resultado: { valor: unknown } | { erro: Error }): void {
+  function entregar(t: Trabalhador, resultado: { valor: unknown } | { erro: Error }, avisar = true): void {
     const p = t.atual;
     if (!p) return;
     if (t.timer) clearTimeout(t.timer);
     t.atual = null;
     t.timer = null;
+    registrar(p, 'erro' in resultado ? resultado.erro : null, avisar);
     if ('erro' in resultado) p.reject(resultado.erro);
     else p.resolve(resultado.valor);
     terminou();
+  }
+
+  /**
+   * Conta a tarefa e, se ela foi interrompida (tempo, memória, thread que caiu), deixa aviso no log com o trace_id do
+   * pedido. Erro de dados que a própria thread devolveu (422 de template, imagem inválida) não é aviso.
+   */
+  function registrar(p: Pendente, erro: Error | null, avisar = true): void {
+    const resultado = erro === null ? 'ok' : erro instanceof ProblemError ? erro.code : 'error';
+    opcoes.metrics?.workerTasks.inc({ task: p.tarefa.tipo, result: resultado });
+    opcoes.metrics?.workerTaskDuration.observe({ task: p.tarefa.tipo }, (performance.now() - p.desde) / 1000);
+    const interrompida =
+      erro !== null &&
+      (!(erro instanceof ProblemError) || erro.status >= 500 || erro.code === 'template_timeout' || erro.code === 'worker_out_of_memory');
+    if (avisar && interrompida) {
+      opcoes.log?.warn({ ...logBindings(p.trecho), task: p.tarefa.tipo, result: resultado, detail: erro?.message }, 'tarefa da thread de trabalho interrompida');
+    }
   }
 
   function criar(): Trabalhador {
@@ -96,7 +128,8 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
       }
       if (r.ok) entregar(t, { valor: r.valor });
       else if ('problema' in r) entregar(t, { erro: new ProblemError(r.problema.status, r.problema.code, r.problema.detail, r.problema.extra) });
-      else entregar(t, { erro: new Error(r.mensagem) });
+      // Erro inesperado dentro da thread: ela mesma já registrou a pilha no log, com o trace_id da tarefa.
+      else entregar(t, { erro: new Error(r.mensagem) }, false);
       if (todos.has(t)) {
         livres.push(t);
         bombear();
@@ -171,10 +204,16 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
     for (const t of livres) t.worker.unref();
   }
 
-  function executar<T>(tarefa: Tarefa, timeoutMs: number | null = null, aoEstourar: (() => ProblemError) | null = null): Promise<T> {
+  function executar<T>(
+    tarefa: Tarefa,
+    contexto: TaskContext | undefined,
+    timeoutMs: number | null = null,
+    aoEstourar: (() => ProblemError) | null = null,
+  ): Promise<T> {
     if (fechando) return Promise.reject(new ProblemError(503, 'shutting_down', 'O serviço está reiniciando. Tente de novo em instantes.', { retryAfterSeconds: 5 }));
     const ocupadas = todos.size - livres.length;
     if (livres.length === 0 && todos.size >= opcoes.threads && fila.length >= opcoes.maxQueue) {
+      opcoes.metrics?.workerTasks.inc({ task: tarefa.tipo, result: 'workers_busy' });
       return Promise.reject(
         new ProblemError(503, 'workers_busy', `Muitos documentos sendo processados agora (${ocupadas} em andamento). Tente de novo em instantes.`, {
           retryAfterSeconds: 2,
@@ -182,8 +221,20 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
       );
     }
     abertas++;
+    // A thread recebe o trecho da tarefa: o que ela registrar no log sai com o mesmo trace_id do pedido.
+    const trecho = childSpan(contexto?.trace ?? null);
+    const mensagem: Tarefa = { ...tarefa, traceparent: formatTraceparent(trecho) };
     return new Promise<T>((resolve, reject) => {
-      const p: Pendente = { tarefa, timeoutMs, aoEstourar, resolve: resolve as (v: unknown) => void, reject, espera: null };
+      const p: Pendente = {
+        tarefa: mensagem,
+        trecho,
+        desde: performance.now(),
+        timeoutMs,
+        aoEstourar,
+        resolve: resolve as (v: unknown) => void,
+        reject,
+        espera: null,
+      };
       fila.push(p);
       bombear();
       if (!fila.includes(p)) return;
@@ -193,12 +244,12 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
         if (i < 0) return;
         fila.splice(i, 1);
         p.espera = null;
-        p.reject(
-          new ProblemError(503, 'workers_busy', `Nenhuma thread de trabalho ficou livre em ${(queueTimeoutMs / 1000).toLocaleString('pt-BR')} s. Tente de novo em instantes.`, {
-            retryAfterSeconds: 2,
-            queueTimeoutMs,
-          }),
-        );
+        const erro = new ProblemError(503, 'workers_busy', `Nenhuma thread de trabalho ficou livre em ${(queueTimeoutMs / 1000).toLocaleString('pt-BR')} s. Tente de novo em instantes.`, {
+          retryAfterSeconds: 2,
+          queueTimeoutMs,
+        });
+        registrar(p, erro, false); // esperar demais na fila é lotação (503), não tarefa interrompida
+        p.reject(erro);
         terminou();
       }, queueTimeoutMs);
       p.espera.unref();
@@ -206,13 +257,13 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
   }
 
   return {
-    async imagesToPdf(imagens, { pageSize, margin }) {
-      const r = await executar<{ pdf: Uint8Array; pages: number }>({ tipo: 'imagesToPdf', imagens, pageSize, margin });
+    async imagesToPdf(imagens, { pageSize, margin }, contexto) {
+      const r = await executar<{ pdf: Uint8Array; pages: number }>({ tipo: 'imagesToPdf', imagens, pageSize, margin }, contexto);
       return { pdf: comoBuffer(r.pdf), pages: r.pages };
     },
-    renderTemplate(html, css, dados) {
+    renderTemplate(html, css, dados, contexto) {
       const limite = opcoes.templateTimeoutMs;
-      return executar<string>({ tipo: 'renderTemplate', html, css, dados }, limite, () =>
+      return executar<string>({ tipo: 'renderTemplate', html, css, dados }, contexto, limite, () =>
         new ProblemError(
           422,
           'template_timeout',
@@ -220,6 +271,10 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
           { timeoutMs: limite },
         ),
       );
+    },
+    stats() {
+      const ocupadas = [...todos].filter((t) => t.atual !== null).length;
+      return { busy: ocupadas, idle: livres.length, queued: fila.length, max: opcoes.threads };
     },
     async close() {
       fechando = true;

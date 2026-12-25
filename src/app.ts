@@ -1,10 +1,12 @@
 import multipart from '@fastify/multipart';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
+import type { IncomingMessage } from 'node:http';
 import Fastify, { type FastifyError, type FastifyInstance } from 'fastify';
 import { jsonSchemaTransform, serializerCompiler, validatorCompiler, type ZodTypeProvider } from 'fastify-type-provider-zod';
 import type { Config } from './config.js';
 import type { Db } from './db.js';
+import { createMetrics, type Metrics } from './metrics.js';
 import { ProblemError, sendProblem } from './problem.js';
 import { filesRoutes } from './routes/files.js';
 import { healthRoutes } from './routes/health.js';
@@ -16,8 +18,16 @@ import { webhooksRoutes } from './routes/webhooks.js';
 import type { PdfRenderer } from './render/renderer.js';
 import type { Storage } from './storage.js';
 import { createRateLimiter, type RateLimiter } from './ratelimit.js';
+import { childSpan, logBindings, parseTraceparent, type Logger, type Trace } from './tracing.js';
 import { createWorkerPool, type WorkerPool } from './workers/pool.js';
 import { z } from 'zod';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    /** Trecho desta requisição: filho do `traceparent` recebido ou raiz de um rastreio novo. */
+    trace: Trace;
+  }
+}
 
 // Mensagens de validação em português (zod 4). Campo ausente ganha uma frase direta em vez de
 // "esperava um texto, recebeu undefined"; o resto vem do locale pt-BR do próprio zod.
@@ -35,10 +45,25 @@ export interface Deps {
   rateLimiter?: RateLimiter;
   /** Opcional: sem ele o app cria um a partir de WORKER_THREADS/WORKER_MAX_QUEUE/TEMPLATE_TIMEOUT_MS e o fecha no close(). */
   workers?: WorkerPool;
+  /** Opcional: sem ele o app cria um registro próprio (o `serve` passa o mesmo do listener de /metrics). */
+  metrics?: Metrics;
+  /** Logger dos laços de fundo (fila e webhooks); o `serve` passa o do app. Sem ele, os laços não registram linhas. */
+  log?: Logger;
 }
 
 /** Deps depois de completadas pelo buildApp. */
-export type AppDeps = Deps & { rateLimiter: RateLimiter; workers: WorkerPool };
+export type AppDeps = Deps & { rateLimiter: RateLimiter; workers: WorkerPool; metrics: Metrics };
+
+/** O trecho nasce junto com o logger da requisição, para que até a 1ª linha ("incoming request") tenha o trace_id. */
+const trechos = new WeakMap<IncomingMessage, Trace>();
+function trechoDe(raw: IncomingMessage): Trace {
+  let trecho = trechos.get(raw);
+  if (!trecho) {
+    trecho = childSpan(parseTraceparent(raw.headers.traceparent));
+    trechos.set(raw, trecho);
+  }
+  return trecho;
+}
 
 /** Níveis de aninhamento aceitos no JSON: muito acima de qualquer uso, e longe de estourar a pilha adiante. */
 const MAX_PROFUNDIDADE = 100;
@@ -62,10 +87,23 @@ function problemaNoCorpo(corpo: unknown): string | null {
   return null;
 }
 
-export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } = {}): Promise<FastifyInstance> {
+export async function buildApp(
+  depsEntrada: Deps,
+  opcoes: { logger?: boolean | { stream: NodeJS.WritableStream } } = {},
+): Promise<FastifyInstance> {
   const config = depsEntrada.config;
+  const metrics = depsEntrada.metrics ?? createMetrics({ db: depsEntrada.db });
+  const app = Fastify({
+    logger: opcoes.logger
+      ? { level: 'info', redact: ['req.headers.authorization'], ...(typeof opcoes.logger === 'object' ? { stream: opcoes.logger.stream } : {}) }
+      : false,
+    bodyLimit: 1024 * 1024,
+    childLoggerFactory: (logger, bindings, opcoesDoLog, raw) =>
+      logger.child({ ...bindings, ...logBindings(trechoDe(raw as IncomingMessage)) }, opcoesDoLog),
+  }).withTypeProvider<ZodTypeProvider>();
   const deps: AppDeps = {
     ...depsEntrada,
+    metrics,
     rateLimiter: depsEntrada.rateLimiter ?? createRateLimiter({ perMinute: config.RATE_LIMIT_PER_MINUTE, burst: config.RATE_LIMIT_BURST }),
     workers:
       depsEntrada.workers ??
@@ -75,12 +113,22 @@ export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } =
         templateTimeoutMs: config.TEMPLATE_TIMEOUT_MS,
         maxMemoryMb: config.WORKER_MAX_MEMORY_MB,
         queueTimeoutMs: config.WORKER_QUEUE_TIMEOUT_MS,
+        metrics,
+        log: app.log,
       }),
   };
-  const app = Fastify({
-    logger: opcoes.logger ? { level: 'info', redact: ['req.headers.authorization'] } : false,
-    bodyLimit: 1024 * 1024,
-  }).withTypeProvider<ZodTypeProvider>();
+  metrics.attachWorkers(() => deps.workers.stats());
+
+  app.decorateRequest('trace', null as unknown as Trace);
+  app.addHook('onRequest', async (request) => {
+    request.trace = trechoDe(request.raw);
+  });
+  app.addHook('onResponse', async (request, reply) => {
+    metrics.httpDuration.observe(
+      { method: request.method, route: request.routeOptions.url ?? 'other', status_code: String(reply.statusCode) },
+      reply.elapsedTime / 1000,
+    );
+  });
 
   // close() espera as requisições em andamento e só então encerra as threads (as tarefas delas já terminaram).
   if (!depsEntrada.workers) app.addHook('onClose', () => deps.workers.close());
@@ -137,7 +185,11 @@ export async function buildApp(depsEntrada: Deps, opcoes: { logger?: boolean } =
       return sendProblem(reply, new ProblemError(status, 'invalid_request', erro.message));
     }
     request.log.error({ err: erro }, 'erro não tratado');
-    return sendProblem(reply, new ProblemError(500, 'internal_error', 'Erro interno. Tente de novo mais tarde.'));
+    // O trace_id acha no log a linha com o erro, sem expor o detalhe a quem chamou.
+    return sendProblem(
+      reply,
+      new ProblemError(500, 'internal_error', 'Erro interno. Tente de novo mais tarde.', { trace_id: request.trace.traceId }),
+    );
   });
 
   await registerOpenApi(app);

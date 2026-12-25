@@ -3,6 +3,8 @@ import { loadConfig } from '../src/config.js';
 import { downloadUrlTtl } from '../src/files.js';
 import { detectType, safeFilename } from '../src/filetype.js';
 import { DEV_KEY, generateKey, hashKey, isKeyFormat, keyPrefix, parseScopes } from '../src/keys.js';
+import { parseMetricsAddr } from '../src/metrics.js';
+import { childSpan, formatTraceparent, parseTraceparent } from '../src/tracing.js';
 
 describe('chaves de API', () => {
   it('gera chaves no formato df_live_ e únicas', () => {
@@ -177,5 +179,33 @@ describe('validade da URL assinada', () => {
   });
   it('arquivo a menos de 1 s de vencer ainda recebe 1 s (o S3 recusa 0)', () => {
     expect(downloadUrlTtl(900, new Date(agora + 300), agora)).toBe(1);
+  });
+});
+
+describe('observabilidade', () => {
+  const base = { DATABASE_URL: 'postgres://x', S3_ENDPOINT: 'http://s3', S3_ACCESS_KEY: 'a', S3_SECRET_KEY: 'b' };
+
+  it('METRICS_ADDR: vazio desliga, [host]:porta liga, resto é recusado', () => {
+    expect(loadConfig(base).METRICS_ADDR).toBe('');
+    expect(loadConfig({ ...base, METRICS_ADDR: ':9464' }).METRICS_ADDR).toBe(':9464');
+    expect(() => loadConfig({ ...base, METRICS_ADDR: '9464' })).toThrow(/METRICS_ADDR/);
+    expect(() => loadConfig({ ...base, METRICS_ADDR: ':70000' })).toThrow(/METRICS_ADDR/);
+    expect(parseMetricsAddr(':9464')).toEqual({ host: '0.0.0.0', port: 9464 });
+    expect(parseMetricsAddr('127.0.0.1:9464')).toEqual({ host: '127.0.0.1', port: 9464 });
+    expect(parseMetricsAddr('[::1]:9464')).toEqual({ host: '::1', port: 9464 });
+  });
+
+  it('traceparent: lê o válido, recusa o inválido e o filho mantém o trace_id', () => {
+    const pai = parseTraceparent('00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01');
+    expect(pai).toEqual({ traceId: '4bf92f3577b34da6a3ce929d0e0e4736', spanId: '00f067aa0ba902b7', sampled: true });
+    expect(parseTraceparent('01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00-futuro')?.sampled).toBe(false);
+    for (const ruim of [undefined, '', 'x', '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra', '00-' + '0'.repeat(32) + '-00f067aa0ba902b7-01']) {
+      expect(parseTraceparent(ruim)).toBeNull();
+    }
+    const filho = childSpan(pai);
+    expect(filho.traceId).toBe(pai!.traceId);
+    expect(filho.spanId).not.toBe(pai!.spanId);
+    expect(formatTraceparent(filho)).toMatch(/^00-4bf92f3577b34da6a3ce929d0e0e4736-[0-9a-f]{16}-01$/);
+    expect(childSpan(null).traceId).toMatch(/^[0-9a-f]{32}$/);
   });
 });
