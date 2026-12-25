@@ -47,6 +47,16 @@ const LACO = '{{#each l}}{{#each @root.l}}{{#each @root.l}}{{this}}{{/each}}{{/e
 const mil = { l: Array.from({ length: 1000 }, (_, i) => i) };
 
 describe('threads de trabalho', () => {
+  it('WORKER_PREWARM: as threads já existem antes do 1º pedido; sem ele, sobem sob demanda', async () => {
+    const quente = pool({ prewarm: true });
+    expect(quente.stats()).toMatchObject({ busy: 0, idle: 2, max: 2 });
+    expect(await quente.renderTemplate('<p>{{nome}}</p>', '', { nome: 'Ana' })).toContain('Ana');
+    expect(quente.stats()).toMatchObject({ busy: 0, idle: 2 }); // nenhuma thread a mais
+
+    const frio = pool();
+    expect(frio.stats()).toMatchObject({ busy: 0, idle: 0 });
+  });
+
   it('PNG de 35 MP vira PDF sem travar a thread principal', async () => {
     const p = pool();
     const imagem = { bytes: pngLiso(7000, 5000), type: 'image/png' as const, label: 'A digitalização' };
