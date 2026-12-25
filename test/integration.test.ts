@@ -741,6 +741,37 @@ describe('retenção', () => {
     await deps.storage.delete('backup/manual.txt');
   });
 
+  it('list pagina com pageSize e deleteMany apaga em lote (inclusive chave que já não existe)', async () => {
+    const prefixo = randomUUID();
+    const chavesNovas = Array.from({ length: 5 }, () => `${prefixo}/${randomUUID()}`);
+    for (const k of chavesNovas) await deps.storage.put(k, PDF, 'application/pdf');
+    const vistas: string[] = [];
+    let paginas = 0;
+    let next: string | undefined;
+    do {
+      const pagina = await deps.storage.list(next, 2);
+      expect(pagina.objects.length).toBeLessThanOrEqual(2);
+      vistas.push(...pagina.objects.map((o) => o.key));
+      paginas++;
+      next = pagina.next;
+    } while (next);
+    expect(paginas).toBeGreaterThanOrEqual(3);
+    for (const k of chavesNovas) expect(vistas).toContain(k);
+    expect(new Set(vistas).size).toBe(vistas.length); // nenhuma chave repetida entre páginas
+
+    expect(await deps.storage.deleteMany([...chavesNovas, `${prefixo}/${randomUUID()}`])).toEqual([]);
+    expect((await chaves()).filter((k) => k.startsWith(`${prefixo}/`))).toEqual([]);
+  });
+
+  it('varredura de órfãos atravessa páginas pequenas e mede a idade pelo relógio do banco', async () => {
+    const orfaos = Array.from({ length: 3 }, () => `${randomUUID()}/${randomUUID()}`);
+    for (const k of orfaos) await deps.storage.put(k, PDF, 'application/pdf');
+    // Sem `agora`: vale o relógio do PostgreSQL. Idade mínima negativa = qualquer objeto já gravado.
+    expect(await sweepOrphanObjects(deps, { idadeMinimaMs: -60_000, pageSize: 1 })).toBeGreaterThanOrEqual(3);
+    const depois = await chaves();
+    for (const k of orfaos) expect(depois).not.toContain(k);
+  });
+
   it('payload de trabalho terminado há mais do prazo é apagado em lotes; o job continua consultável', async () => {
     while (await runOnce(deps, 60_000));
     const pedir = async (html: string) =>

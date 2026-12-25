@@ -53,6 +53,10 @@ const storage: Storage = {
   },
   get: async (chaveObjeto) => objetos.get(chaveObjeto) ?? Buffer.alloc(0),
   delete: async (chaveObjeto) => void objetos.delete(chaveObjeto),
+  deleteMany: async (chaves) => {
+    for (const c of chaves) objetos.delete(c);
+    return [];
+  },
   signedDownloadUrl: async (chaveObjeto) => `http://s3.test/${chaveObjeto}`,
   ping: async () => true,
   ensureBucket: async () => undefined,

@@ -21,6 +21,7 @@ function montar(opcoes: { bancoNoAr: boolean; armazenamentoNoAr: boolean }) {
     signedDownloadUrl: async () => 'http://s3/x',
     ping: async () => opcoes.armazenamentoNoAr,
     ensureBucket: async () => undefined,
+    deleteMany: async () => [],
     list: async () => ({ objects: [] }),
   };
   const renderer: PdfRenderer = {

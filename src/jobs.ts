@@ -1,4 +1,5 @@
 import type { Deps } from './app.js';
+import { LOCK_ORPHAN_SWEEP, LOCK_RETENTION_SWEEP, withTryAdvisoryLock } from './db.js';
 import { presentFile, saveFile, sweepAllExpiredFiles, sweepOrphanObjects, type FileRow } from './files.js';
 import { ProblemError } from './problem.js';
 import type { RenderOptions } from './render/renderer.js';
@@ -296,6 +297,61 @@ export async function runOnce(deps: Deps, leaseMs: number): Promise<boolean> {
   return true;
 }
 
+type LogFn = (msg: string, erro?: unknown) => void;
+
+/** Resultado de uma rodada de varredura: rodou, outra réplica estava varrendo, ou falhou (já no log). */
+export type SweepStatus = 'ran' | 'skipped' | 'error';
+
+/**
+ * Retenção (arquivos vencidos e payloads antigos) sob a trava LOCK_RETENTION_SWEEP: com várias réplicas, só uma varre
+ * por rodada; as outras recebem 'skipped' sem esperar. Erros vão para o log, não sobem.
+ */
+export async function runRetentionSweep(deps: Pick<Deps, 'db' | 'storage'>, dias: number, parar: () => boolean, log: LogFn): Promise<SweepStatus> {
+  let falhou = false;
+  try {
+    const r = await withTryAdvisoryLock(deps.db, LOCK_RETENTION_SWEEP, async () => {
+      try {
+        const n = await sweepAllExpiredFiles(deps, 100, parar, (recusados) =>
+          log(`retenção: ${recusados} arquivo(s) vencido(s) recusado(s) pelo armazenamento; ficam para a próxima rodada`),
+        );
+        if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
+      } catch (erro) {
+        falhou = true;
+        log('falha na varredura de retenção', erro);
+      }
+      try {
+        const p = await purgeAllJobPayloads(deps, dias, 500, parar);
+        if (p) log(`retenção: payload de ${p} trabalho(s) antigo(s) apagado(s)`);
+      } catch (erro) {
+        falhou = true;
+        log('falha ao apagar payloads antigos', erro);
+      }
+    });
+    if (!r.ran) return 'skipped';
+    return falhou ? 'error' : 'ran';
+  } catch (erro) {
+    log('falha na varredura de retenção', erro);
+    return 'error';
+  }
+}
+
+/** Varredura de objetos órfãos sob a trava LOCK_ORPHAN_SWEEP (uma réplica por vez), com quantos apagou quando rodou. */
+export async function runOrphanSweep(
+  deps: Pick<Deps, 'db' | 'storage'>,
+  opcoes: Parameters<typeof sweepOrphanObjects>[1],
+  log: LogFn,
+): Promise<{ status: SweepStatus; apagados: number }> {
+  try {
+    const r = await withTryAdvisoryLock(deps.db, LOCK_ORPHAN_SWEEP, () => sweepOrphanObjects(deps, opcoes));
+    if (!r.ran) return { status: 'skipped', apagados: 0 };
+    if (r.value) log(`armazenamento: ${r.value} objeto(s) sem registro apagado(s)`);
+    return { status: 'ran', apagados: r.value };
+  } catch (erro) {
+    log('falha na varredura de objetos órfãos', erro);
+    return { status: 'error', apagados: 0 };
+  }
+}
+
 /** Worker no próprio processo da API: consulta a fila e varre arquivos vencidos de tempos em tempos. */
 export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) => void): { stop(): Promise<void> } {
   const { JOBS_POLL_MS, JOBS_LEASE_MS, RETENTION_SWEEP_MS, JOB_PAYLOAD_RETENTION_DAYS, ORPHAN_SWEEP_MS, ORPHAN_MIN_AGE_HOURS } = deps.config;
@@ -332,34 +388,18 @@ export function startBackground(deps: Deps, log: (msg: string, erro?: unknown) =
   let varrendo: Promise<void> | null = null;
   let varrendoOrfaos: Promise<void> | null = null;
   const varrer = () => {
-    varrendo ??= (async () => {
-      try {
-        const n = await sweepAllExpiredFiles(deps, 100, () => parado);
-        if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
-      } catch (erro) {
-        log('falha na varredura de retenção', erro);
-      }
-      try {
-        const p = await purgeAllJobPayloads(deps, JOB_PAYLOAD_RETENTION_DAYS, 500, () => parado);
-        if (p) log(`retenção: payload de ${p} trabalho(s) antigo(s) apagado(s)`);
-      } catch (erro) {
-        log('falha ao apagar payloads antigos', erro);
-      }
-    })().finally(() => {
-      varrendo = null;
-    });
+    varrendo ??= runRetentionSweep(deps, JOB_PAYLOAD_RETENTION_DAYS, () => parado, log)
+      .then(() => undefined)
+      .finally(() => {
+        varrendo = null;
+      });
   };
   const varrerOrfaos = () => {
-    varrendoOrfaos ??= (async () => {
-      try {
-        const n = await sweepOrphanObjects(deps, { idadeMinimaMs: ORPHAN_MIN_AGE_HOURS * 3_600_000, parar: () => parado });
-        if (n) log(`armazenamento: ${n} objeto(s) sem registro apagado(s)`);
-      } catch (erro) {
-        log('falha na varredura de objetos órfãos', erro);
-      }
-    })().finally(() => {
-      varrendoOrfaos = null;
-    });
+    varrendoOrfaos ??= runOrphanSweep(deps, { idadeMinimaMs: ORPHAN_MIN_AGE_HOURS * 3_600_000, parar: () => parado }, log)
+      .then(() => undefined)
+      .finally(() => {
+        varrendoOrfaos = null;
+      });
   };
   varrer();
   varrerOrfaos();

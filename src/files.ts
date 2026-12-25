@@ -97,19 +97,28 @@ export async function findFile(db: Db, clientId: string, id: string): Promise<Fi
 }
 
 /** Apaga do armazenamento e do banco até `limite` arquivos vencidos; devolve quantos apagou. */
-export async function sweepExpiredFiles({ db, storage }: Pick<Deps, 'db' | 'storage'>, limite = 100): Promise<number> {
+export async function sweepExpiredFiles(deps: Pick<Deps, 'db' | 'storage'>, limite = 100): Promise<number> {
+  return (await sweepExpiredBatch(deps, limite, [])).apagados;
+}
+
+/**
+ * Um lote da retenção, pulando os arquivos em `pular` (recusados pelo S3 nesta rodada). Objetos primeiro, num
+ * DeleteObjects só: o que o S3 recusar mantém a linha e volta na próxima rodada.
+ */
+async function sweepExpiredBatch(
+  { db, storage }: Pick<Deps, 'db' | 'storage'>,
+  limite: number,
+  pular: string[],
+): Promise<{ lidas: number; apagados: number; recusados: string[] }> {
   const { rows } = await db.query<Pick<FileRow, 'id' | 'storage_key'>>(
-    'SELECT id, storage_key FROM files WHERE expires_at <= now() ORDER BY expires_at LIMIT $1',
-    [limite],
+    'SELECT id, storage_key FROM files WHERE expires_at <= now() AND NOT (id = ANY($2::uuid[])) ORDER BY expires_at, id LIMIT $1',
+    [limite, pular],
   );
-  let apagados = 0;
-  for (const linha of rows) {
-    // Objeto primeiro: se cair no meio, a linha continua e a próxima varredura tenta de novo.
-    await storage.delete(linha.storage_key);
-    await db.query('DELETE FROM files WHERE id = $1', [linha.id]);
-    apagados++;
-  }
-  return apagados;
+  if (rows.length === 0) return { lidas: 0, apagados: 0, recusados: [] };
+  const recusadas = new Set(await storage.deleteMany(rows.map((r) => r.storage_key)));
+  const apagar = rows.filter((r) => !recusadas.has(r.storage_key)).map((r) => r.id);
+  if (apagar.length > 0) await db.query('DELETE FROM files WHERE id = ANY($1::uuid[])', [apagar]);
+  return { lidas: rows.length, apagados: apagar.length, recusados: rows.filter((r) => recusadas.has(r.storage_key)).map((r) => r.id) };
 }
 
 /**
@@ -120,13 +129,19 @@ export async function sweepAllExpiredFiles(
   deps: Pick<Deps, 'db' | 'storage'>,
   lote = 100,
   parar: () => boolean = () => false,
+  aoRecusar: (quantos: number) => void = () => undefined,
 ): Promise<number> {
   let total = 0;
+  // Recusados pelo S3 (permissão, object lock) saem da consulta até o fim da rodada: não ocupam o lote de novo
+  // nem fazem a rodada parar antes de chegar aos outros vencidos.
+  const recusados: string[] = [];
   while (!parar()) {
-    const n = await sweepExpiredFiles(deps, lote);
-    total += n;
-    if (n < lote) break;
+    const r = await sweepExpiredBatch(deps, lote, recusados);
+    total += r.apagados;
+    recusados.push(...r.recusados);
+    if (r.lidas < lote) break;
   }
+  if (recusados.length > 0) aoRecusar(recusados.length);
   return total;
 }
 
@@ -136,29 +151,37 @@ const CHAVE_DO_SERVICO = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a
 /**
  * Apaga objetos do bucket que não têm linha em `files` (processo que caiu entre gravar o objeto e o INSERT). Só
  * considera objetos com mais de `idadeMinimaMs`: um envio em andamento grava o objeto segundos antes da linha, então
- * nunca é confundido com órfão. Devolve quantos apagou.
+ * nunca é confundido com órfão. A idade é medida pelo relógio do banco (o mesmo de `files.created_at`), não pelo da
+ * réplica, que pode estar adiantado. Apaga em lote (um DeleteObjects por página) e devolve quantos apagou.
  */
 export async function sweepOrphanObjects(
   { db, storage }: Pick<Deps, 'db' | 'storage'>,
-  opcoes: { idadeMinimaMs: number; agora?: number; parar?: () => boolean },
+  opcoes: { idadeMinimaMs: number; agora?: number; parar?: () => boolean; pageSize?: number },
 ): Promise<number> {
-  const limite = (opcoes.agora ?? Date.now()) - opcoes.idadeMinimaMs;
+  const agora = opcoes.agora ?? (await relogioDoBanco(db));
+  const limite = agora - opcoes.idadeMinimaMs;
   let apagados = 0;
   let next: string | undefined;
   do {
-    const pagina = await storage.list(next);
+    const pagina = await storage.list(next, opcoes.pageSize);
     const candidatos = pagina.objects.filter((o) => CHAVE_DO_SERVICO.test(o.key) && o.lastModified.getTime() <= limite).map((o) => o.key);
     if (candidatos.length > 0) {
       const { rows } = await db.query<{ storage_key: string }>('SELECT storage_key FROM files WHERE storage_key = ANY($1::text[])', [candidatos]);
       const conhecidas = new Set(rows.map((r) => r.storage_key));
-      for (const chave of candidatos) {
+      const orfaos = candidatos.filter((chave) => !conhecidas.has(chave));
+      if (orfaos.length > 0) {
         if (opcoes.parar?.()) return apagados;
-        if (conhecidas.has(chave)) continue;
-        await storage.delete(chave);
-        apagados++;
+        const recusadas = await storage.deleteMany(orfaos);
+        apagados += orfaos.length - recusadas.length;
       }
     }
     next = pagina.next;
   } while (next && !opcoes.parar?.());
   return apagados;
+}
+
+/** Agora, em milissegundos, pelo relógio do PostgreSQL. */
+async function relogioDoBanco(db: Db): Promise<number> {
+  const { rows } = await db.query<{ ms: string }>('SELECT (extract(epoch FROM now()) * 1000)::bigint::text AS ms');
+  return Number(rows[0]!.ms);
 }
