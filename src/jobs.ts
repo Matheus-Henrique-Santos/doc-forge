@@ -2,6 +2,7 @@ import type { Deps } from './app.js';
 import { presentFile, saveFile, sweepAllExpiredFiles, sweepOrphanObjects, type FileRow } from './files.js';
 import { ProblemError } from './problem.js';
 import type { RenderOptions } from './render/renderer.js';
+import { childSpan, formatTraceparent, logBindings, parseTraceparent, type Trace } from './tracing.js';
 import { deliverDue } from './webhooks.js';
 
 /** Tudo o que o worker precisa para gerar o PDF: o template já foi aplicado na hora do pedido. */
@@ -22,11 +23,21 @@ export interface JobRow {
   file_id: string | null;
   error: { code: string; detail: string } | null;
   lease_token: string | null;
+  /** Trecho W3C da requisição que pediu o trabalho; cada tentativa abre um trecho filho dele. */
+  traceparent: string | null;
   created_at: Date;
   finished_at: Date | null;
 }
 
 export const MAX_ATTEMPTS = 3;
+
+/**
+ * Rastreio do trabalho: o da requisição que o pediu ou, para trabalho sem traceparent (gravado antes da migration
+ * 010), um trace_id fixo tirado do próprio id (o uuid tem 32 dígitos hexa): todas as tentativas ficam no mesmo rastreio.
+ */
+export function jobTrace(job: Pick<JobRow, 'id' | 'traceparent'>): Trace {
+  return parseTraceparent(job.traceparent) ?? { traceId: job.id.replaceAll('-', '').toLowerCase(), spanId: '1'.repeat(16), sampled: true };
+}
 
 /** Espera antes da próxima tentativa de um job: 10 s, 40 s (dobra duas vezes por falha, teto de 10 min). */
 export function jobRetryDelaySeconds(tentativas: number): number {
@@ -38,10 +49,10 @@ export async function renderAndSave(deps: Deps, clientId: string, p: RenderPaylo
   return saveFile(deps, clientId, pdf, 'application/pdf', p.filename, { source: 'render', pages, template: p.template });
 }
 
-export async function enqueueRender(deps: Deps, clientId: string, payload: RenderPayload): Promise<JobRow> {
+export async function enqueueRender(deps: Deps, clientId: string, payload: RenderPayload, trace?: Trace): Promise<JobRow> {
   const { rows } = await deps.db.query<JobRow>(
-    "INSERT INTO jobs (client_id, kind, payload) VALUES ($1, 'render', $2) RETURNING *",
-    [clientId, JSON.stringify(payload)],
+    "INSERT INTO jobs (client_id, kind, payload, traceparent) VALUES ($1, 'render', $2, $3) RETURNING *",
+    [clientId, JSON.stringify(payload), trace ? formatTraceparent(trace) : null],
   );
   return rows[0]!;
 }
@@ -105,13 +116,15 @@ export async function presentJob(deps: Deps, job: JobRow) {
 
 /**
  * Agenda os webhooks do cliente para os jobs devolvidos pela CTE `j` (colunas id, client_id, status,
- * file_id, error, finished_at). `evento` é uma expressão SQL do tipo text; NULL não agenda nada.
+ * file_id, error, finished_at, traceparent). `evento` é uma expressão SQL do tipo text; NULL não agenda nada.
+ * `rastreio` é o traceparent gravado na entrega (cada tentativa de envio abre um trecho filho dele).
  */
-function agendarWebhooks(evento: string): string {
-  return `INSERT INTO webhook_deliveries (webhook_id, event, payload)
+function agendarWebhooks(evento: string, rastreio = 'j.traceparent'): string {
+  return `INSERT INTO webhook_deliveries (webhook_id, event, payload, traceparent)
      SELECT w.id, ${evento},
             jsonb_build_object('createdAt', j.finished_at,
-              'data', jsonb_build_object('job', jsonb_build_object('id', j.id, 'status', j.status, 'fileId', j.file_id, 'error', j.error)))
+              'data', jsonb_build_object('job', jsonb_build_object('id', j.id, 'status', j.status, 'fileId', j.file_id, 'error', j.error))),
+            ${rastreio}
        FROM j JOIN webhooks w ON w.client_id = j.client_id AND w.active AND ${evento} = ANY (w.events)
       WHERE ${evento} IS NOT NULL`;
 }
@@ -142,20 +155,31 @@ export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise
  * Trabalho venenoso: a lease venceu de novo e as tentativas acabaram (o worker cai ou trava sempre no
  * mesmo documento). Vira failed com aviso por webhook, em vez de ser pego para sempre. Devolve quantos.
  */
-export async function failExhaustedLeases(deps: Pick<Deps, 'db'>): Promise<number> {
-  const { rows } = await deps.db.query<{ n: number }>(
+export async function failExhaustedLeases(deps: Pick<Deps, 'db' | 'metrics' | 'log'>): Promise<number> {
+  const { rows } = await deps.db.query<{ id: string; kind: string; attempts: number; traceparent: string | null }>(
     `WITH j AS (
        UPDATE jobs SET status = 'failed', locked_until = NULL, lease_token = NULL, finished_at = now(),
               error = jsonb_build_object('code', 'lease_expired',
                         'detail', 'O processamento foi interrompido ' || attempts || ' vezes sem terminar.')
         WHERE id IN (SELECT id FROM jobs WHERE status = 'running' AND locked_until < now() AND attempts >= $1
                       FOR UPDATE SKIP LOCKED)
-        RETURNING id, client_id, status, file_id, error, finished_at),
-     w AS (${agendarWebhooks("'render.failed'::text")})
-     SELECT count(*)::int AS n FROM j`,
+        RETURNING id, client_id, kind, status, file_id, error, finished_at, attempts, traceparent),
+     w AS (${agendarWebhooks(
+       "'render.failed'::text",
+       // Trabalho sem rastreio gravado: o mesmo trace_id derivado do id que o log usa (jobTrace).
+       "COALESCE(j.traceparent, '00-' || replace(j.id::text, '-', '') || '-1111111111111111-01')",
+     )})
+     SELECT id, kind, attempts, traceparent FROM j`,
     [MAX_ATTEMPTS],
   );
-  return rows[0]?.n ?? 0;
+  for (const job of rows) {
+    deps.metrics?.jobs.inc({ kind: job.kind, result: 'lease_expired' });
+    deps.log?.warn(
+      { ...logBindings(childSpan(jobTrace(job))), job_id: job.id, kind: job.kind, attempt: job.attempts, code: 'lease_expired' },
+      'trabalho interrompido demais: marcado como falho',
+    );
+  }
+  return rows.length;
 }
 
 /**
@@ -167,6 +191,7 @@ async function concluir(
   deps: Pick<Deps, 'db'>,
   job: Pick<JobRow, 'id' | 'lease_token'>,
   campos: { status: JobRow['status']; fileId?: string; error?: JobRow['error']; retryInSeconds?: number },
+  trecho: Trace,
 ): Promise<boolean> {
   const evento = campos.status === 'succeeded' ? 'render.completed' : campos.status === 'failed' ? 'render.failed' : null;
   const { rows } = await deps.db.query<{ n: number }>(
@@ -176,9 +201,18 @@ async function concluir(
               run_after = now() + make_interval(secs => $6)
         WHERE id = $1 AND status = 'running' AND lease_token = $7
         RETURNING id, client_id, status, file_id, error, finished_at),
-     w AS (${agendarWebhooks('$5::text')})
+     w AS (${agendarWebhooks('$5::text', '$8::text')})
      SELECT count(*)::int AS n FROM j`,
-    [job.id, campos.status, campos.fileId ?? null, campos.error ? JSON.stringify(campos.error) : null, evento, campos.retryInSeconds ?? 0, job.lease_token],
+    [
+      job.id,
+      campos.status,
+      campos.fileId ?? null,
+      campos.error ? JSON.stringify(campos.error) : null,
+      evento,
+      campos.retryInSeconds ?? 0,
+      job.lease_token,
+      formatTraceparent(trecho),
+    ],
   );
   return (rows[0]?.n ?? 0) > 0;
 }
@@ -188,24 +222,69 @@ async function concluir(
  * tenta até 3 vezes. Devolve false se a lease foi perdida no meio (o resultado deste worker é descartado).
  */
 export async function processJob(deps: Deps, job: JobRow): Promise<boolean> {
-  try {
-    const arquivo = await renderAndSave(deps, job.client_id, job.payload);
-    const dono = await concluir(deps, job, { status: 'succeeded', fileId: arquivo.id });
-    // Outro worker assumiu: o arquivo gerado aqui não é referenciado por ninguém; vence agora e a varredura de retenção apaga.
-    if (!dono) await deps.db.query('UPDATE files SET expires_at = now() WHERE id = $1', [arquivo.id]);
+  // Cada tentativa é um trecho filho do pedido: o log do worker e o webhook saem com o trace_id de quem pediu.
+  const trecho = childSpan(jobTrace(job));
+  const log = deps.log?.child({ ...logBindings(trecho), job_id: job.id, kind: job.kind, attempt: job.attempts });
+  const inicio = performance.now();
+  const medir = (resultado: string, desfecho: 'succeeded' | 'failed' | 'retry' | 'lease_lost', dono: boolean): boolean => {
+    const final = dono ? resultado : 'lease_lost';
+    const segundos = (performance.now() - inicio) / 1000;
+    deps.metrics?.jobs.inc({ kind: job.kind, result: final });
+    deps.metrics?.jobDuration.observe({ kind: job.kind, outcome: dono ? desfecho : 'lease_lost' }, segundos);
+    if (!dono) log?.warn({ duration_ms: Math.round(segundos * 1000) }, 'trabalho assumido por outro worker: resultado descartado');
     return dono;
-  } catch (erro) {
+  };
+  const falhou = async (erro: unknown): Promise<boolean> => {
     if (erro instanceof ProblemError && erro.status < 500) {
-      return concluir(deps, job, { status: 'failed', error: { code: erro.code, detail: erro.detail } });
+      const dono = await concluir(deps, job, { status: 'failed', error: { code: erro.code, detail: erro.detail } }, trecho);
+      if (dono) log?.warn({ code: erro.code }, 'trabalho falhou');
+      return medir(erro.code, 'failed', dono);
     } else if (job.attempts >= MAX_ATTEMPTS) {
-      return concluir(deps, job, {
-        status: 'failed',
-        error: { code: erro instanceof ProblemError ? erro.code : 'internal_error', detail: `Falhou após ${job.attempts} tentativas.` },
-      });
+      const code = erro instanceof ProblemError ? erro.code : 'internal_error';
+      const dono = await concluir(deps, job, { status: 'failed', error: { code, detail: `Falhou após ${job.attempts} tentativas.` } }, trecho);
+      if (dono) log?.error({ err: erro, code }, 'trabalho falhou depois de todas as tentativas');
+      return medir(code, 'failed', dono);
     } else {
-      return concluir(deps, job, { status: 'queued', retryInSeconds: jobRetryDelaySeconds(job.attempts) });
+      const espera = jobRetryDelaySeconds(job.attempts);
+      const dono = await concluir(deps, job, { status: 'queued', retryInSeconds: espera }, trecho);
+      if (dono) log?.warn({ err: erro, retry_in_seconds: espera }, 'trabalho volta para a fila');
+      return medir('retry', 'retry', dono);
     }
+  };
+  let arquivo: FileRow;
+  try {
+    arquivo = await renderAndSave(deps, job.client_id, job.payload);
+  } catch (erro) {
+    return falhou(erro);
   }
+  let dono: boolean;
+  try {
+    dono = await concluir(deps, job, { status: 'succeeded', fileId: arquivo.id }, trecho);
+  } catch (erro) {
+    // Erro ambíguo (ex.: a conexão caiu): a instrução pode ter sido gravada antes de a resposta se perder. Relê o job:
+    // concluído com este arquivo = sucesso de verdade (o webhook já saiu com ele). Senão o PDF sem dono vence e o
+    // trabalho segue a regra de erro inesperado, em vez de esperar a lease vencer sem deixar rastro.
+    const { rows } = await deps.db
+      .query<{ status: string; file_id: string | null }>('SELECT status, file_id FROM jobs WHERE id = $1', [job.id])
+      .catch(() => ({ rows: [] as Array<{ status: string; file_id: string | null }> }));
+    if (rows[0]?.status === 'succeeded' && rows[0].file_id === arquivo.id) {
+      log?.info({ duration_ms: Math.round(performance.now() - inicio), pages: arquivo.pages, err: erro }, 'trabalho concluído');
+      return medir('succeeded', 'succeeded', true);
+    }
+    await vencerSemDono(deps, arquivo.id);
+    return falhou(erro);
+  }
+  // Outro worker assumiu: o arquivo gerado aqui não é referenciado por ninguém; vence agora e a varredura de retenção apaga.
+  if (!dono) await vencerSemDono(deps, arquivo.id);
+  else log?.info({ duration_ms: Math.round(performance.now() - inicio), pages: arquivo.pages }, 'trabalho concluído');
+  return medir('succeeded', 'succeeded', dono);
+}
+
+/** Vence um PDF gerado por uma tentativa descartada, só se nenhum trabalho apontar para ele. */
+async function vencerSemDono(deps: Pick<Deps, 'db'>, fileId: string): Promise<void> {
+  await deps.db
+    .query('UPDATE files SET expires_at = now() WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM jobs WHERE file_id = $1)', [fileId])
+    .catch(() => undefined);
 }
 
 /** Processa um trabalho, se houver. Devolve true se processou (útil para drenar a fila nos testes). */

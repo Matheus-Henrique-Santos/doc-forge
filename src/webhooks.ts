@@ -1,6 +1,7 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import type { Deps } from './app.js';
 import { describeNetworkError, postJson } from './netguard.js';
+import { childSpan, formatTraceparent, logBindings, parseTraceparent } from './tracing.js';
 
 export const WEBHOOK_EVENTS = ['render.completed', 'render.failed'] as const;
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
@@ -33,6 +34,7 @@ interface DeliveryRow {
   attempts: number;
   url: string;
   secret: string;
+  traceparent: string | null;
 }
 
 /**
@@ -49,7 +51,11 @@ export async function deactivateWebhook(db: Deps['db'], id: string): Promise<voi
 }
 
 /** Pega até `limite` entregas vencidas (SKIP LOCKED: vários processos não enviam a mesma) e tenta cada uma. */
-export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20, agora: () => number = Date.now): Promise<number> {
+export async function deliverDue(
+  deps: Pick<Deps, 'db' | 'config' | 'metrics' | 'log'>,
+  limite = 20,
+  agora: () => number = Date.now,
+): Promise<number> {
   const { rows } = await deps.db.query<DeliveryRow>(
     `UPDATE webhook_deliveries d SET attempts = d.attempts + 1, next_attempt_at = now() + interval '5 minutes'
        FROM webhooks w
@@ -57,11 +63,15 @@ export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20,
         AND d.id IN (SELECT p.id FROM webhook_deliveries p JOIN webhooks a ON a.id = p.webhook_id AND a.active
                       WHERE p.status = 'pending' AND p.next_attempt_at <= now()
                       ORDER BY p.next_attempt_at FOR UPDATE OF p SKIP LOCKED LIMIT $1)
-      RETURNING d.id, d.event, d.payload, d.attempts, w.url, w.secret`,
+      RETURNING d.id, d.event, d.payload, d.attempts, w.url, w.secret, d.traceparent`,
     [limite],
   );
   const enviar = async (entrega: DeliveryRow) => {
     const corpo = JSON.stringify({ id: entrega.id, event: entrega.event, ...(entrega.payload as object) });
+    // Cada tentativa é um trecho filho do trabalho que gerou o evento; o destino recebe o traceparent e continua a árvore.
+    const trecho = childSpan(parseTraceparent(entrega.traceparent));
+    const inicio = performance.now();
+    deps.metrics?.deliveriesInFlight.inc();
     let status: number | null = null;
     let erro: string | null = null;
     try {
@@ -73,20 +83,32 @@ export async function deliverDue(deps: Pick<Deps, 'db' | 'config'>, limite = 20,
           'docforge-event': entrega.event,
           'docforge-delivery': entrega.id,
           'docforge-signature': sign(entrega.secret, corpo, Math.floor(agora() / 1000)),
+          traceparent: formatTraceparent(trecho),
         },
         corpo,
         { timeoutMs: TIMEOUT_MS, allowPrivate: webhooksAllowPrivate(deps.config) },
       );
     } catch (e) {
       erro = describeNetworkError(e);
+    } finally {
+      deps.metrics?.deliveriesInFlight.dec();
     }
-    if (status !== null && status >= 200 && status < 300) {
+    const entregue = status !== null && status >= 200 && status < 300;
+    const esgotou = !entregue && entrega.attempts >= MAX_DELIVERY_ATTEMPTS;
+    const resultado = entregue ? 'delivered' : esgotou ? 'failed' : 'retry';
+    const ms = performance.now() - inicio;
+    deps.metrics?.deliveries.inc({ event: entrega.event, result: resultado });
+    deps.metrics?.deliveryDuration.observe({ result: resultado }, ms / 1000);
+    // Sem URL nem segredo no log: o id da entrega acha o destino em /v1/webhooks/{id}/deliveries.
+    const campos = { ...logBindings(trecho), delivery_id: entrega.id, event: entrega.event, attempt: entrega.attempts, status, duration_ms: Math.round(ms) };
+    if (entregue) deps.log?.info(campos, 'webhook entregue');
+    else deps.log?.warn({ ...campos, result: resultado, error: erro ?? `HTTP ${status}` }, 'falha ao entregar webhook');
+    if (entregue) {
       await deps.db.query(
         "UPDATE webhook_deliveries SET status = 'delivered', delivered_at = now(), last_status = $2, last_error = NULL WHERE id = $1",
         [entrega.id, status],
       );
     } else {
-      const esgotou = entrega.attempts >= MAX_DELIVERY_ATTEMPTS;
       await deps.db.query(
         `UPDATE webhook_deliveries
             SET status = $2, last_status = $3, last_error = $4, next_attempt_at = now() + make_interval(secs => $5)

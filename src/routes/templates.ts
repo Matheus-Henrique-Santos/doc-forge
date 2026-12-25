@@ -77,7 +77,7 @@ export function templatesRoutes(deps: AppDeps): FastifyPluginAsync {
         const { data, version } = request.body;
         const t = await findTemplate(db, request.client.id, request.params.name, version);
         if (!t) throw naoEncontrado(request.params.name, version);
-        const html = await deps.workers.renderTemplate(t.html, t.css, data ?? t.sample_data ?? {});
+        const html = await deps.workers.renderTemplate(t.html, t.css, data ?? t.sample_data ?? {}, { trace: request.trace });
         // A prévia é HTML do próprio cliente: CSP bloqueia scripts e rede se alguém abrir no navegador.
         return reply
           .type('text/html; charset=utf-8')

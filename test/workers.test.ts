@@ -1,7 +1,9 @@
 import { setImmediate as imediato, setTimeout as espera } from 'node:timers/promises';
 import { PDFDocument } from 'pdf-lib';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createMetrics } from '../src/metrics.js';
 import { ProblemError } from '../src/problem.js';
+import type { Logger } from '../src/tracing.js';
 import { createWorkerPool, type WorkerPool } from '../src/workers/pool.js';
 import { pngLiso } from './support/png.js';
 
@@ -137,5 +139,82 @@ describe('threads de trabalho', () => {
     expect(terminou).toBe(true);
     expect(await naFila).toBe('na fila');
     expect((await conversao).pages).toBe(1);
+  });
+});
+
+describe('rastreio e métricas das threads', () => {
+  const PAI = { traceId: '4bf92f3577b34da6a3ce929d0e0e4736', spanId: '00f067aa0ba902b7', sampled: true };
+
+  function registrador() {
+    const linhas: Array<Record<string, unknown>> = [];
+    const gravar = (level: string) => (obj: object, msg: string) => linhas.push({ level, ...obj, msg });
+    const log: Logger = { info: gravar('info'), warn: gravar('warn'), error: gravar('error'), child: () => log };
+    return { linhas, log };
+  }
+
+  it('erro inesperado dentro da thread vai para o log com a pilha e o trace_id do pedido', async () => {
+    const { linhas, log } = registrador();
+    const p = pool({ log });
+    // bytes ausente: TypeError dentro da thread, não um erro de dados previsto.
+    const imagem = { bytes: undefined as unknown as Buffer, type: 'image/png' as const, label: 'quebrada' };
+    const erro = await p.imagesToPdf([imagem], { pageSize: 'A4', margin: 0 }, { trace: PAI }).catch((e: unknown) => e);
+    expect(erro).not.toBeInstanceOf(ProblemError);
+    // A pilha da thread chega na thread principal (o "erro não tratado" do app a registra também).
+    expect((erro as Error).stack).toContain('tarefas.ts');
+    expect(linhas).toHaveLength(1);
+    expect(linhas[0]).toMatchObject({ level: 'error', msg: 'falha na thread de trabalho', trace_id: PAI.traceId, task: 'imagesToPdf' });
+    expect(linhas[0]!['span_id']).toMatch(/^[0-9a-f]{16}$/);
+    expect(linhas[0]!['span_id']).not.toBe(PAI.spanId);
+    expect(String((linhas[0]!['err'] as Error).stack)).toContain('TypeError');
+    // A thread segue servindo.
+    expect(await p.renderTemplate('{{a}}', '', { a: 'ok' })).toBe('ok');
+  });
+
+  it('logger que lança não deixa a tarefa sem resposta nem trava o close()', async () => {
+    const explode = () => {
+      throw new Error('logger quebrado');
+    };
+    const log: Logger = { info: explode, warn: explode, error: explode, child: () => log };
+    const p = createWorkerPool({ threads: 1, maxQueue: 10, templateTimeoutMs: 200, log });
+    await expect(p.renderTemplate(LACO, '', mil)).rejects.toMatchObject({ code: 'template_timeout' });
+    // Erro inesperado dentro da thread (o log dele também lança).
+    const quebrada = { bytes: undefined as unknown as Buffer, type: 'image/png' as const, label: 'quebrada' };
+    await expect(p.imagesToPdf([quebrada], { pageSize: 'A4', margin: 0 })).rejects.toThrow();
+    await p.close();
+  });
+
+  it('template cortado pelo tempo vira aviso com o trace_id e conta na métrica', async () => {
+    const { linhas, log } = registrador();
+    const metrics = createMetrics();
+    const p = pool({ templateTimeoutMs: 200, metrics, log });
+    await expect(p.renderTemplate(LACO, '', mil, { trace: PAI })).rejects.toMatchObject({ code: 'template_timeout' });
+    expect(await p.renderTemplate('{{a}}', '', { a: 'ok' }, { trace: PAI })).toBe('ok');
+    expect(linhas).toHaveLength(1);
+    expect(linhas[0]).toMatchObject({ level: 'warn', trace_id: PAI.traceId, task: 'renderTemplate', result: 'template_timeout' });
+    const corpo = await metrics.registry.metrics();
+    expect(corpo).toMatch(/^docforge_worker_tasks_total\{task="renderTemplate",result="template_timeout"\} 1/m);
+    expect(corpo).toMatch(/^docforge_worker_tasks_total\{task="renderTemplate",result="ok"\} 1/m);
+    expect(corpo).toMatch(/^docforge_worker_task_duration_seconds_count\{task="renderTemplate"\} 2/m);
+  });
+
+  it('erro de dados da thread conta pelo code e não vira aviso', async () => {
+    const { linhas, log } = registrador();
+    const metrics = createMetrics();
+    const p = pool({ metrics, log });
+    await expect(p.renderTemplate('{{falta}}', '', {})).rejects.toMatchObject({ code: 'missing_variable' });
+    expect(linhas).toHaveLength(0);
+    expect(await metrics.registry.metrics()).toMatch(/^docforge_worker_tasks_total\{task="renderTemplate",result="missing_variable"\} 1/m);
+  });
+
+  it('stats mostra threads ocupadas e tarefas na fila', async () => {
+    const p = pool({ threads: 1, templateTimeoutMs: 300 });
+    expect(p.stats()).toEqual({ busy: 0, idle: 0, queued: 0, max: 1 });
+    const laco = p.renderTemplate(LACO, '', mil).catch(() => undefined);
+    const naFila = p.renderTemplate('{{a}}', '', { a: 1 });
+    expect(p.stats()).toMatchObject({ busy: 1, queued: 1 });
+    await laco;
+    await naFila;
+    await espera(20);
+    expect(p.stats()).toMatchObject({ busy: 0, queued: 0 });
   });
 });

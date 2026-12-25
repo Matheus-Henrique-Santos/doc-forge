@@ -77,6 +77,8 @@ services:
       TEMPLATE_TIMEOUT_MS: ${TEMPLATE_TIMEOUT_MS:-2000}
       WORKER_MAX_MEMORY_MB: ${WORKER_MAX_MEMORY_MB:-512}
       WORKER_QUEUE_TIMEOUT_MS: ${WORKER_QUEUE_TIMEOUT_MS:-30000}
+      # Prometheus: GET /metrics nesta porta, só na rede do compose (de propósito sem `ports`).
+      METRICS_ADDR: ":9464"
     # Webhooks para um servidor no seu PC: http://host.docker.internal:<porta> (Docker Desktop já resolve;
     # no Docker Engine do Linux/WSL este mapeamento faz o mesmo).
     extra_hosts:

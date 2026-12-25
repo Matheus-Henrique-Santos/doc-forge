@@ -5,6 +5,7 @@ import { createClient, seedDevClient } from './clients.js';
 import { loadConfig } from './config.js';
 import { createPool, migrate } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
+import { createMetrics, startMetricsServer } from './metrics.js';
 import { createChromiumRenderer } from './render/renderer.js';
 import { startBackground } from './jobs.js';
 import { createS3Storage } from './storage.js';
@@ -26,11 +27,18 @@ async function serve(): Promise<void> {
     maxQueue: config.RENDER_MAX_QUEUE,
     executablePath: config.CHROMIUM_PATH,
   });
-  const deps = { config, db, storage, renderer };
+  const metrics = createMetrics({ db, defaults: true });
+  const deps = { config, db, storage, renderer, metrics };
   const app = await buildApp(deps, { logger: true });
-  const fundo = startBackground(deps, (msg, erro) => (erro ? app.log.error({ err: erro }, msg) : app.log.info(msg)));
+  // Sobe antes da fila: porta ocupada encerra o processo sem ter pegado (e prendido) nenhum trabalho.
+  const servidorDeMetricas = config.METRICS_ADDR
+    ? await startMetricsServer(metrics.registry, config.METRICS_ADDR, (erro) => app.log.error({ err: erro }, 'falha no listener de /metrics'))
+    : null;
+  if (servidorDeMetricas) app.log.info({ port: servidorDeMetricas.port }, 'métricas Prometheus em /metrics (listener separado)');
+  const fundo = startBackground({ ...deps, log: app.log }, (msg, erro) => (erro ? app.log.error({ err: erro }, msg) : app.log.info(msg)));
   const encerrar = async () => {
     await app.close();
+    await servidorDeMetricas?.close();
     await fundo.stop();
     await renderer.close();
     await db.end();

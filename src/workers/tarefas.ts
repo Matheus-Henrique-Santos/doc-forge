@@ -4,15 +4,19 @@ import { ProblemError } from '../problem.js';
 import { renderTemplate } from '../templates/engine.js';
 
 /** Trabalho pesado em CPU que sai da thread principal para não travar as outras requisições (nem o /health). */
-export type Tarefa =
+export type Tarefa = (
   | { tipo: 'imagesToPdf'; imagens: ImageInput[]; pageSize: PageSize; margin: number }
-  | { tipo: 'renderTemplate'; html: string; css: string; dados: unknown };
+  | { tipo: 'renderTemplate'; html: string; css: string; dados: unknown }
+) & {
+  /** Trecho W3C da tarefa (filho do pedido que a gerou), posto pelo pool. */
+  traceparent?: string;
+};
 
 export type Resposta =
   | { pronto: true }
   | { ok: true; valor: unknown }
   | { ok: false; problema: { status: number; code: string; detail: string; extra: Record<string, unknown> } }
-  | { ok: false; mensagem: string };
+  | { ok: false; mensagem: string; pilha?: string | undefined };
 
 /** Entre threads o Buffer chega como Uint8Array: volta a ser Buffer sem copiar. */
 const comoBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -40,10 +44,12 @@ parentPort?.on('message', async (tarefa: Tarefa) => {
     resposta = { ok: true, valor: feito.valor };
     transferir = feito.transferir;
   } catch (erro) {
-    resposta =
-      erro instanceof ProblemError
-        ? { ok: false, problema: { status: erro.status, code: erro.code, detail: erro.detail, extra: erro.extra } }
-        : { ok: false, mensagem: erro instanceof Error ? erro.message : String(erro) };
+    if (erro instanceof ProblemError) {
+      resposta = { ok: false, problema: { status: erro.status, code: erro.code, detail: erro.detail, extra: erro.extra } };
+    } else {
+      // Só a mensagem e a pilha atravessam: a thread principal registra no log, com o trace_id da tarefa.
+      resposta = { ok: false, mensagem: erro instanceof Error ? erro.message : String(erro), pilha: erro instanceof Error ? erro.stack : undefined };
+    }
   }
   parentPort?.postMessage(resposta, transferir);
 });

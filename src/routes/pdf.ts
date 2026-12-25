@@ -187,7 +187,11 @@ export function pdfRoutes(deps: AppDeps): FastifyPluginAsync {
         }
         const imagens: ImageInput[] = [];
         for (const { linha, type } of linhas) imagens.push({ bytes: await storage.get(linha.storage_key), type, label: `O arquivo ${linha.id}` });
-        const { pdf, pages } = await deps.workers.imagesToPdf(imagens, { pageSize: request.body.pageSize, margin: request.body.margin });
+        const { pdf, pages } = await deps.workers.imagesToPdf(
+          imagens,
+          { pageSize: request.body.pageSize, margin: request.body.margin },
+          { trace: request.trace },
+        );
         const salvo = await saveFile(deps, request.client.id, pdf, 'application/pdf', nomePdf(request.body.filename, 'imagens.pdf'), {
           source: 'transform',
           pages,
