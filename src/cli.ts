@@ -30,9 +30,12 @@ async function serve(): Promise<void> {
   const metrics = createMetrics({ db, defaults: true });
   const deps = { config, db, storage, renderer, metrics };
   const app = await buildApp(deps, { logger: true });
-  const fundo = startBackground({ ...deps, log: app.log }, (msg, erro) => (erro ? app.log.error({ err: erro }, msg) : app.log.info(msg)));
-  const servidorDeMetricas = config.METRICS_ADDR ? await startMetricsServer(metrics.registry, config.METRICS_ADDR) : null;
+  // Sobe antes da fila: porta ocupada encerra o processo sem ter pegado (e prendido) nenhum trabalho.
+  const servidorDeMetricas = config.METRICS_ADDR
+    ? await startMetricsServer(metrics.registry, config.METRICS_ADDR, (erro) => app.log.error({ err: erro }, 'falha no listener de /metrics'))
+    : null;
   if (servidorDeMetricas) app.log.info({ port: servidorDeMetricas.port }, 'métricas Prometheus em /metrics (listener separado)');
+  const fundo = startBackground({ ...deps, log: app.log }, (msg, erro) => (erro ? app.log.error({ err: erro }, msg) : app.log.info(msg)));
   const encerrar = async () => {
     await app.close();
     await servidorDeMetricas?.close();

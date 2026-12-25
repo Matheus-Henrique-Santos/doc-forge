@@ -285,7 +285,11 @@ export function parseMetricsAddr(valor: string): { host: string; port: number } 
  * Listener separado só com GET/HEAD /metrics: a porta não é publicada no compose nem passa pelo proxy da API,
  * e quem raspa não precisa (nem deve ter) chave de cliente.
  */
-export async function startMetricsServer(registry: Registry, endereco: string): Promise<{ server: Server; port: number; close: () => Promise<void> }> {
+export async function startMetricsServer(
+  registry: Registry,
+  endereco: string,
+  aoFalhar: (erro: Error) => void = () => undefined,
+): Promise<{ server: Server; port: number; close: () => Promise<void> }> {
   const { host, port } = parseMetricsAddr(endereco);
   const server = createServer((request, response) => {
     const caminho = (request.url ?? '').split('?', 1)[0];
@@ -310,7 +314,12 @@ export async function startMetricsServer(registry: Registry, endereco: string): 
   server.keepAliveTimeout = 5_000;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(port, host, () => resolve());
+    server.listen(port, host, () => {
+      // Depois de escutar, erro do listener (ex.: EMFILE no accept) vai para o log em vez de derrubar o processo.
+      server.off('error', reject);
+      server.on('error', aoFalhar);
+      resolve();
+    });
   });
   return {
     server,

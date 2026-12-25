@@ -215,10 +215,18 @@ jobs:
                   print(json.dumps({"tp": self.headers.get("traceparent"), "body": json.loads(corpo)}), flush=True)
                   self.send_response(204); self.end_headers()
           http.server.HTTPServer(("0.0.0.0", 8080), H).serve_forever()'
+          # Sem o receptor e o webhook depois do passo (o validate seguinte geraria entregas falhas).
+          limpar() {
+            [ -s wh.json ] && curl -s -o /dev/null -X DELETE "localhost:8100/v1/webhooks/$(jq -r .id wh.json)" -H "$H" || true
+            docker rm -f receptor > /dev/null 2>&1 || true
+          }
+          trap limpar EXIT
+          pronto=0
           for _ in $(seq 1 40); do
-            docker exec receptor python -c 'import socket; socket.create_connection(("127.0.0.1", 8080), 1)' 2>/dev/null && break
+            if docker exec receptor python -c 'import socket; socket.create_connection(("127.0.0.1", 8080), 1)' 2>/dev/null; then pronto=1; break; fi
             sleep 0.25
           done
+          if [ "$pronto" != 1 ]; then docker logs receptor; echo "receptor não subiu"; exit 1; fi
           curl -fsS localhost:8100/v1/webhooks -H "$H" -H "$J" -d '{"url":"http://receptor:8080/docforge","events":["render.completed"]}' | tee wh.json
           rastreio=4bf92f3577b34da6a3ce929d0e0e4736
           curl -fsS localhost:8100/v1/renders -H "$H" -H "$J" -H "traceparent: 00-$rastreio-00f067aa0ba902b7-01" \
@@ -232,10 +240,11 @@ jobs:
           cat estado.json
           jq -e '.status == "succeeded" and .file.filename == "fila.pdf" and .file.expiresAt != null' estado.json
           for _ in $(seq 1 40); do
-            docker logs receptor 2>/dev/null | grep -q '"tp"' && break
+            docker logs receptor > receptor.log 2>/dev/null || true
+            grep -q '"tp"' receptor.log && break
             sleep 0.5
           done
-          linha=$(docker logs receptor 2>/dev/null | grep '"tp"' | head -n 1)
+          linha=$(grep '"tp"' receptor.log | head -n 1)
           echo "$linha" | jq -e --arg id "$(jq -r .id job.json)" '.body.event == "render.completed" and .body.data.job.id == $id'
           # O webhook continua o rastreio de quem pediu o render (trecho próprio da tentativa).
           echo "$linha" | jq -e --arg t "$rastreio" '.tp | test("^00-" + $t + "-[0-9a-f]{16}-01$")'
@@ -250,11 +259,11 @@ jobs:
           grep -q 'request completed' rastreio.log
           grep -q 'trabalho concluído' rastreio.log
           grep -q 'webhook entregue' rastreio.log
-          if grep -q 'receptor:8080' rastreio.log; then echo "URL do webhook apareceu no log"; exit 1; fi
+          if grep -q 'receptor:8080' api.log; then echo "URL do webhook apareceu no log"; exit 1; fi
           # /metrics só no listener interno (porta não publicada) e sem id de cliente, trabalho ou arquivo.
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8100/metrics)" = 404
           for _ in $(seq 1 20); do
-            docker compose exec -T api node -e "fetch('http://127.0.0.1:9464/metrics').then((r) => r.text()).then((t) => process.stdout.write(t))" > metrics.txt
+            docker compose exec -T api node -e "fetch('http://127.0.0.1:9464/metrics').then((r) => r.text()).then((t) => process.stdout.write(t))" > metrics.txt || true
             grep -qE '^docforge_webhook_delivery_attempts_total\{event="render.completed",result="delivered"\} [1-9]' metrics.txt && break
             sleep 0.5
           done
@@ -267,7 +276,6 @@ jobs:
           for id in "$(jq -r .id job.json)" "$(jq -r .file.id estado.json)" "$(jq -r .id wh.json)" df_dev_matheus_123; do
             if grep -qF "$id" metrics.txt; then echo "id $id apareceu no /metrics"; exit 1; fi
           done
-          docker rm -f receptor > /dev/null
       - name: Reinício mantém o seed idempotente
         run: |
           docker compose restart api

@@ -238,7 +238,14 @@ const ERROS: Record<string, string> = {
 };
 const PROBLEMA = {
   type: 'object',
-  properties: { type: { type: 'string' }, title: { type: 'string' }, status: { type: 'integer' }, code: { type: 'string' }, detail: { type: 'string' } },
+  properties: {
+    type: { type: 'string' },
+    title: { type: 'string' },
+    status: { type: 'integer' },
+    code: { type: 'string' },
+    detail: { type: 'string' },
+    trace_id: { type: 'string', description: 'Só no 500: o `trace_id` da linha de log com o erro' },
+  },
   required: ['status', 'code', 'detail'],
 };
 

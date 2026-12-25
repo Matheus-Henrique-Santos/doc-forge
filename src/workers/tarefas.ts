@@ -2,7 +2,6 @@ import { parentPort } from 'node:worker_threads';
 import { imagesToPdf, type ImageInput, type PageSize } from '../pdf/images.js';
 import { ProblemError } from '../problem.js';
 import { renderTemplate } from '../templates/engine.js';
-import { logBindings, parseTraceparent } from '../tracing.js';
 
 /** Trabalho pesado em CPU que sai da thread principal para não travar as outras requisições (nem o /health). */
 export type Tarefa = (
@@ -17,7 +16,7 @@ export type Resposta =
   | { pronto: true }
   | { ok: true; valor: unknown }
   | { ok: false; problema: { status: number; code: string; detail: string; extra: Record<string, unknown> } }
-  | { ok: false; mensagem: string };
+  | { ok: false; mensagem: string; pilha?: string | undefined };
 
 /** Entre threads o Buffer chega como Uint8Array: volta a ser Buffer sem copiar. */
 const comoBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -37,18 +36,6 @@ async function executar(tarefa: Tarefa): Promise<{ valor: unknown; transferir: A
   }
 }
 
-/**
- * Erro inesperado: só a mensagem atravessa para a thread principal, então a pilha fica registrada aqui, numa linha
- * JSON no mesmo formato do pino (level 50 = error), com o trace_id do pedido. Nada dos dados do documento vai junto.
- */
-function registrarFalha(tarefa: Tarefa, erro: unknown): void {
-  const trecho = parseTraceparent(tarefa.traceparent);
-  const err = erro instanceof Error ? { type: erro.name, message: erro.message, stack: erro.stack } : { message: String(erro) };
-  process.stderr.write(
-    JSON.stringify({ level: 50, time: Date.now(), ...(trecho ? logBindings(trecho) : {}), task: tarefa.tipo, err, msg: 'falha na thread de trabalho' }) + '\n',
-  );
-}
-
 parentPort?.on('message', async (tarefa: Tarefa) => {
   let resposta: Resposta;
   let transferir: ArrayBuffer[] = [];
@@ -60,8 +47,8 @@ parentPort?.on('message', async (tarefa: Tarefa) => {
     if (erro instanceof ProblemError) {
       resposta = { ok: false, problema: { status: erro.status, code: erro.code, detail: erro.detail, extra: erro.extra } };
     } else {
-      resposta = { ok: false, mensagem: erro instanceof Error ? erro.message : String(erro) };
-      registrarFalha(tarefa, erro);
+      // Só a mensagem e a pilha atravessam: a thread principal registra no log, com o trace_id da tarefa.
+      resposta = { ok: false, mensagem: erro instanceof Error ? erro.message : String(erro), pilha: erro instanceof Error ? erro.stack : undefined };
     }
   }
   parentPort?.postMessage(resposta, transferir);

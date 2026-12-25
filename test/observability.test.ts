@@ -12,7 +12,9 @@ import { claimJob, processJob, runOnce } from '../src/jobs.js';
 import { createMetrics, startMetricsServer, type Metrics } from '../src/metrics.js';
 import type { PdfRenderer } from '../src/render/renderer.js';
 import type { Storage } from '../src/storage.js';
-import { parseTraceparent, type Logger } from '../src/tracing.js';
+import type { TaskContext, WorkerPool } from '../src/workers/pool.js';
+import { pngLiso } from './support/png.js';
+import { parseTraceparent, type Logger, type Trace } from '../src/tracing.js';
 import { deliverDue } from '../src/webhooks.js';
 
 /**
@@ -86,7 +88,7 @@ beforeAll(async () => {
   });
   app = await buildApp(deps, { logger: { stream: saida } });
   await app.ready();
-  chave = (await createClient(db, 'Oficina Rastreio', ['files:read', 'files:write', 'renders:write', 'templates:read', 'templates:write'])).key;
+  chave = (await createClient(db, 'Oficina Rastreio', ['files:read', 'files:write', 'renders:write', 'templates:read', 'templates:write', 'pdf:write'])).key;
   receptor = createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -216,6 +218,97 @@ describe('rastreio W3C', () => {
     const r = await app.inject({ method: 'POST', url: '/v1/templates/recibo/preview', headers: auth({ traceparent: PAI }), payload: { data: { n: 7 } } });
     expect(r.statusCode).toBe(200);
     expect(await valor('docforge_worker_tasks_total', { task: 'renderTemplate', result: 'ok' })).toBe(antes + 1);
+  });
+
+  it('as três rotas que usam as threads entregam o trecho da requisição ao pool', async () => {
+    const vistos: Array<{ tarefa: string; trace: Trace | undefined }> = [];
+    const guardar = (tarefa: string, contexto?: TaskContext) => vistos.push({ tarefa, trace: contexto?.trace });
+    const falso: WorkerPool = {
+      imagesToPdf: async (_i, _o, contexto) => (guardar('imagesToPdf', contexto), { pdf: Buffer.from('%PDF-1.4\n%%EOF\n'), pages: 1 }),
+      renderTemplate: async (html, _c, _d, contexto) => (guardar('renderTemplate', contexto), html),
+      stats: () => ({ busy: 0, idle: 0, queued: 0, max: 1 }),
+      close: async () => undefined,
+    };
+    const espiao = await buildApp({ ...deps, metrics: createMetrics(), workers: falso });
+    try {
+      const h = auth({ traceparent: PAI });
+      const fronteira = '----df';
+      const up = await espiao.inject({
+        method: 'POST',
+        url: '/v1/files',
+        headers: { ...auth(), 'content-type': `multipart/form-data; boundary=${fronteira}` },
+        payload: Buffer.concat([
+          Buffer.from(`--${fronteira}\r\nContent-Disposition: form-data; name="file"; filename="a.png"\r\nContent-Type: image/png\r\n\r\n`),
+          pngLiso(4, 4),
+          Buffer.from(`\r\n--${fronteira}--\r\n`),
+        ]),
+      });
+      expect(up.statusCode).toBe(201);
+      expect((await espiao.inject({ method: 'POST', url: '/v1/templates/recibo/preview', headers: h, payload: {} })).statusCode).toBe(200);
+      expect((await espiao.inject({ method: 'POST', url: '/v1/renders', headers: h, payload: { template: 'recibo', data: { n: 1 } } })).statusCode).toBe(201);
+      expect((await espiao.inject({ method: 'POST', url: '/v1/images/to-pdf', headers: h, payload: { files: [up.json().id] } })).statusCode).toBe(201);
+    } finally {
+      await espiao.close();
+    }
+    expect(vistos.map((v) => v.tarefa)).toEqual(['renderTemplate', 'renderTemplate', 'imagesToPdf']);
+    for (const v of vistos) expect(v.trace?.traceId).toBe(PAI_TRACE);
+  });
+
+  it('template cortado pelo tempo: o aviso da thread tem o trace_id da requisição', async () => {
+    const put = await app.inject({
+      method: 'PUT',
+      url: '/v1/templates/laco',
+      headers: auth(),
+      payload: { html: '{{#each l}}{{#each @root.l}}{{#each @root.l}}{{this}}{{/each}}{{/each}}{{/each}}' },
+    });
+    expect([200, 201]).toContain(put.statusCode);
+    const saida = new Writable({
+      write(pedaco, _codificacao, pronto) {
+        for (const linha of String(pedaco).split('\n').filter(Boolean)) linhas.push(JSON.parse(linha));
+        pronto();
+      },
+    });
+    const curto = await buildApp({ ...deps, metrics: createMetrics(), config: { ...deps.config, TEMPLATE_TIMEOUT_MS: 100 } }, { logger: { stream: saida } });
+    try {
+      linhas.length = 0;
+      const dados = { l: Array.from({ length: 1000 }, (_, i) => i) };
+      const r = await curto.inject({ method: 'POST', url: '/v1/templates/laco/preview', headers: auth({ traceparent: PAI }), payload: { data: dados } });
+      expect(r.json()).toMatchObject({ code: 'template_timeout' });
+      expect(linhas.find((l) => l['msg'] === 'tarefa da thread de trabalho interrompida')).toMatchObject({
+        trace_id: PAI_TRACE,
+        task: 'renderTemplate',
+        result: 'template_timeout',
+      });
+    } finally {
+      await curto.close();
+    }
+  });
+
+  it('PDF gerado mas resultado não gravado: o arquivo vence, o trabalho volta para a fila e o log tem o rastreio', async () => {
+    const r = await app.inject({ method: 'POST', url: '/v1/renders', headers: auth({ traceparent: PAI }), payload: { html: '<p>z</p>', async: true } });
+    const job = await claimJob(deps, 60_000);
+    expect(job?.id).toBe(r.json().id);
+    let falhar = true;
+    const instavel = {
+      query: (texto: string, params?: unknown[]) => {
+        if (falhar && typeof texto === 'string' && texto.includes('WITH j AS') && params?.[1] === 'succeeded') {
+          falhar = false;
+          return Promise.reject(new Error('Connection terminated unexpectedly'));
+        }
+        return db.query(texto, params);
+      },
+    } as unknown as Db;
+    linhas.length = 0;
+    const antes = await valor('docforge_jobs_total', { kind: 'render', result: 'retry' });
+    expect(await processJob({ ...deps, db: instavel }, job!)).toBe(true);
+    expect(falhar).toBe(false);
+    expect(await valor('docforge_jobs_total', { kind: 'render', result: 'retry' })).toBe(antes + 1);
+    expect(linhas.find((l) => l['msg'] === 'trabalho volta para a fila')).toMatchObject({ trace_id: PAI_TRACE, job_id: job!.id });
+    const { rows } = await db.query<{ status: string; file_id: string | null }>('SELECT status, file_id FROM jobs WHERE id = $1', [job!.id]);
+    expect(rows[0]).toEqual({ status: 'queued', file_id: null });
+    const vencidos = await db.query("SELECT count(*)::int AS n FROM files WHERE expires_at <= now() AND source = 'render'");
+    expect(vencidos.rows[0].n).toBeGreaterThanOrEqual(1);
+    await db.query("UPDATE jobs SET status = 'failed', finished_at = now() WHERE id = $1", [job!.id]);
   });
 
   it('trabalho pego por outro worker conta lease_lost e não loga como concluído', async () => {

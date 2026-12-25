@@ -1,6 +1,6 @@
 import { setImmediate as imediato, setTimeout as espera } from 'node:timers/promises';
 import { PDFDocument } from 'pdf-lib';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createMetrics } from '../src/metrics.js';
 import { ProblemError } from '../src/problem.js';
 import type { Logger } from '../src/tracing.js';
@@ -153,26 +153,31 @@ describe('rastreio e métricas das threads', () => {
   }
 
   it('erro inesperado dentro da thread vai para o log com a pilha e o trace_id do pedido', async () => {
-    const saida: string[] = [];
-    const original = process.stderr.write.bind(process.stderr);
-    const espiao = vi.spyOn(process.stderr, 'write').mockImplementation(((pedaco: string | Uint8Array, ...resto: never[]) => {
-      saida.push(String(pedaco));
-      return original(pedaco, ...resto);
-    }) as typeof process.stderr.write);
-    try {
-      const p = pool();
-      // bytes ausente: TypeError dentro da thread, não um erro de dados previsto.
-      const imagem = { bytes: undefined as unknown as Buffer, type: 'image/png' as const, label: 'quebrada' };
-      await expect(p.imagesToPdf([imagem], { pageSize: 'A4', margin: 0 }, { trace: PAI })).rejects.not.toBeInstanceOf(ProblemError);
-      await vi.waitFor(() => expect(saida.join('')).toContain('falha na thread de trabalho'), { timeout: 2000 });
-    } finally {
-      espiao.mockRestore();
-    }
-    const linha = JSON.parse(saida.join('').split('\n').find((l) => l.includes('falha na thread de trabalho'))!);
-    expect(linha).toMatchObject({ level: 50, trace_id: PAI.traceId, task: 'imagesToPdf' });
-    expect(linha.span_id).toMatch(/^[0-9a-f]{16}$/);
-    expect(linha.span_id).not.toBe(PAI.spanId);
-    expect(linha.err.stack).toContain('TypeError');
+    const { linhas, log } = registrador();
+    const p = pool({ log });
+    // bytes ausente: TypeError dentro da thread, não um erro de dados previsto.
+    const imagem = { bytes: undefined as unknown as Buffer, type: 'image/png' as const, label: 'quebrada' };
+    const erro = await p.imagesToPdf([imagem], { pageSize: 'A4', margin: 0 }, { trace: PAI }).catch((e: unknown) => e);
+    expect(erro).not.toBeInstanceOf(ProblemError);
+    // A pilha da thread chega na thread principal (o "erro não tratado" do app a registra também).
+    expect((erro as Error).stack).toContain('tarefas.ts');
+    expect(linhas).toHaveLength(1);
+    expect(linhas[0]).toMatchObject({ level: 'error', msg: 'falha na thread de trabalho', trace_id: PAI.traceId, task: 'imagesToPdf' });
+    expect(linhas[0]!['span_id']).toMatch(/^[0-9a-f]{16}$/);
+    expect(linhas[0]!['span_id']).not.toBe(PAI.spanId);
+    expect(String((linhas[0]!['err'] as Error).stack)).toContain('TypeError');
+    // A thread segue servindo.
+    expect(await p.renderTemplate('{{a}}', '', { a: 'ok' })).toBe('ok');
+  });
+
+  it('logger que lança não deixa a tarefa sem resposta nem trava o close()', async () => {
+    const explode = () => {
+      throw new Error('logger quebrado');
+    };
+    const log: Logger = { info: explode, warn: explode, error: explode, child: () => log };
+    const p = createWorkerPool({ threads: 1, maxQueue: 10, templateTimeoutMs: 200, log });
+    await expect(p.renderTemplate(LACO, '', mil)).rejects.toMatchObject({ code: 'template_timeout' });
+    await p.close();
   });
 
   it('template cortado pelo tempo vira aviso com o trace_id e conta na métrica', async () => {

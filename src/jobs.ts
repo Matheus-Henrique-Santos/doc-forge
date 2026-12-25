@@ -31,6 +31,14 @@ export interface JobRow {
 
 export const MAX_ATTEMPTS = 3;
 
+/**
+ * Rastreio do trabalho: o da requisição que o pediu ou, para trabalho sem traceparent (gravado antes da migration
+ * 010), um trace_id fixo tirado do próprio id (o uuid tem 32 dígitos hexa): todas as tentativas ficam no mesmo rastreio.
+ */
+export function jobTrace(job: Pick<JobRow, 'id' | 'traceparent'>): Trace {
+  return parseTraceparent(job.traceparent) ?? { traceId: job.id.replaceAll('-', '').toLowerCase(), spanId: '1'.repeat(16), sampled: true };
+}
+
 /** Espera antes da próxima tentativa de um job: 10 s, 40 s (dobra duas vezes por falha, teto de 10 min). */
 export function jobRetryDelaySeconds(tentativas: number): number {
   return Math.min(10 * 4 ** Math.max(0, tentativas - 1), 600);
@@ -148,25 +156,26 @@ export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise
  * mesmo documento). Vira failed com aviso por webhook, em vez de ser pego para sempre. Devolve quantos.
  */
 export async function failExhaustedLeases(deps: Pick<Deps, 'db' | 'metrics' | 'log'>): Promise<number> {
-  const { rows } = await deps.db.query<{ kind: string; n: number }>(
+  const { rows } = await deps.db.query<{ id: string; kind: string; attempts: number; traceparent: string | null }>(
     `WITH j AS (
        UPDATE jobs SET status = 'failed', locked_until = NULL, lease_token = NULL, finished_at = now(),
               error = jsonb_build_object('code', 'lease_expired',
                         'detail', 'O processamento foi interrompido ' || attempts || ' vezes sem terminar.')
         WHERE id IN (SELECT id FROM jobs WHERE status = 'running' AND locked_until < now() AND attempts >= $1
                       FOR UPDATE SKIP LOCKED)
-        RETURNING id, client_id, kind, status, file_id, error, finished_at, traceparent),
+        RETURNING id, client_id, kind, status, file_id, error, finished_at, attempts, traceparent),
      w AS (${agendarWebhooks("'render.failed'::text")})
-     SELECT kind, count(*)::int AS n FROM j GROUP BY kind`,
+     SELECT id, kind, attempts, traceparent FROM j`,
     [MAX_ATTEMPTS],
   );
-  let total = 0;
-  for (const { kind, n } of rows) {
-    deps.metrics?.jobs.inc({ kind, result: 'lease_expired' }, n);
-    total += n;
+  for (const job of rows) {
+    deps.metrics?.jobs.inc({ kind: job.kind, result: 'lease_expired' });
+    deps.log?.warn(
+      { ...logBindings(childSpan(jobTrace(job))), job_id: job.id, kind: job.kind, attempt: job.attempts, code: 'lease_expired' },
+      'trabalho interrompido demais: marcado como falho',
+    );
   }
-  if (total) deps.log?.warn({ jobs: total }, 'trabalho(s) interrompido(s) demais: marcados como falhos (lease_expired)');
-  return total;
+  return rows.length;
 }
 
 /**
@@ -210,7 +219,7 @@ async function concluir(
  */
 export async function processJob(deps: Deps, job: JobRow): Promise<boolean> {
   // Cada tentativa é um trecho filho do pedido: o log do worker e o webhook saem com o trace_id de quem pediu.
-  const trecho = childSpan(parseTraceparent(job.traceparent));
+  const trecho = childSpan(jobTrace(job));
   const log = deps.log?.child({ ...logBindings(trecho), job_id: job.id, kind: job.kind, attempt: job.attempts });
   const inicio = performance.now();
   const medir = (resultado: string, desfecho: 'succeeded' | 'failed' | 'retry' | 'lease_lost', dono: boolean): boolean => {
@@ -221,10 +230,7 @@ export async function processJob(deps: Deps, job: JobRow): Promise<boolean> {
     if (!dono) log?.warn({ duration_ms: Math.round(segundos * 1000) }, 'trabalho assumido por outro worker: resultado descartado');
     return dono;
   };
-  let arquivo: FileRow;
-  try {
-    arquivo = await renderAndSave(deps, job.client_id, job.payload);
-  } catch (erro) {
+  const falhou = async (erro: unknown): Promise<boolean> => {
     if (erro instanceof ProblemError && erro.status < 500) {
       const dono = await concluir(deps, job, { status: 'failed', error: { code: erro.code, detail: erro.detail } }, trecho);
       if (dono) log?.warn({ code: erro.code }, 'trabalho falhou');
@@ -240,10 +246,24 @@ export async function processJob(deps: Deps, job: JobRow): Promise<boolean> {
       if (dono) log?.warn({ err: erro, retry_in_seconds: espera }, 'trabalho volta para a fila');
       return medir('retry', 'retry', dono);
     }
+  };
+  let arquivo: FileRow;
+  try {
+    arquivo = await renderAndSave(deps, job.client_id, job.payload);
+  } catch (erro) {
+    return falhou(erro);
   }
-  const dono = await concluir(deps, job, { status: 'succeeded', fileId: arquivo.id }, trecho);
+  let dono: boolean;
+  try {
+    dono = await concluir(deps, job, { status: 'succeeded', fileId: arquivo.id }, trecho);
+  } catch (erro) {
+    // PDF gerado, mas o resultado não foi gravado (ex.: conexão caiu): o arquivo vence agora (sem dono, a retenção
+    // apaga) e o trabalho segue a regra de erro inesperado, em vez de esperar a lease vencer sem deixar rastro.
+    await deps.db.query('UPDATE files SET expires_at = now() WHERE id = $1', [arquivo.id]).catch(() => undefined);
+    return falhou(erro);
+  }
   // Outro worker assumiu: o arquivo gerado aqui não é referenciado por ninguém; vence agora e a varredura de retenção apaga.
-  if (!dono) await deps.db.query('UPDATE files SET expires_at = now() WHERE id = $1', [arquivo.id]);
+  if (!dono) await deps.db.query('UPDATE files SET expires_at = now() WHERE id = $1', [arquivo.id]).catch(() => undefined);
   else log?.info({ duration_ms: Math.round(performance.now() - inicio), pages: arquivo.pages }, 'trabalho concluído');
   return medir('succeeded', 'succeeded', dono);
 }

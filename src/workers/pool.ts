@@ -95,7 +95,11 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
     if (t.timer) clearTimeout(t.timer);
     t.atual = null;
     t.timer = null;
-    registrar(p, 'erro' in resultado ? resultado.erro : null, avisar);
+    try {
+      registrar(p, 'erro' in resultado ? resultado.erro : null, avisar);
+    } catch {
+      // Métrica ou log com problema nunca deixa a tarefa sem resposta (nem o close() esperando para sempre).
+    }
     if ('erro' in resultado) p.reject(resultado.erro);
     else p.resolve(resultado.valor);
     terminou();
@@ -113,7 +117,10 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
       erro !== null &&
       (!(erro instanceof ProblemError) || erro.status >= 500 || erro.code === 'template_timeout' || erro.code === 'worker_out_of_memory');
     if (avisar && interrompida) {
-      opcoes.log?.warn({ ...logBindings(p.trecho), task: p.tarefa.tipo, result: resultado, detail: erro?.message }, 'tarefa da thread de trabalho interrompida');
+      const campos = { ...logBindings(p.trecho), task: p.tarefa.tipo, result: resultado };
+      // Erro do próprio worker (thread que caiu) leva a pilha; tempo e memória estourados são aviso.
+      if (erro instanceof ProblemError) opcoes.log?.warn({ ...campos, detail: erro.message }, 'tarefa da thread de trabalho interrompida');
+      else opcoes.log?.error({ ...campos, err: erro }, 'tarefa da thread de trabalho interrompida');
     }
   }
 
@@ -128,8 +135,12 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
       }
       if (r.ok) entregar(t, { valor: r.valor });
       else if ('problema' in r) entregar(t, { erro: new ProblemError(r.problema.status, r.problema.code, r.problema.detail, r.problema.extra) });
-      // Erro inesperado dentro da thread: ela mesma já registrou a pilha no log, com o trace_id da tarefa.
-      else entregar(t, { erro: new Error(r.mensagem) }, false);
+      else {
+        // Erro inesperado dentro da thread: a pilha vem junto e vai para o log com o trace_id da tarefa.
+        const erro = Object.assign(new Error(r.mensagem), r.pilha ? { stack: r.pilha } : {});
+        if (t.atual) opcoes.log?.error({ ...logBindings(t.atual.trecho), task: t.atual.tarefa.tipo, err: erro }, 'falha na thread de trabalho');
+        entregar(t, { erro }, false);
+      }
       if (todos.has(t)) {
         livres.push(t);
         bombear();
@@ -248,7 +259,11 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
           retryAfterSeconds: 2,
           queueTimeoutMs,
         });
-        registrar(p, erro, false); // esperar demais na fila é lotação (503), não tarefa interrompida
+        try {
+          registrar(p, erro, false); // esperar demais na fila é lotação (503), não tarefa interrompida
+        } catch {
+          // idem entregar()
+        }
         p.reject(erro);
         terminou();
       }, queueTimeoutMs);
