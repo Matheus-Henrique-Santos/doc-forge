@@ -59,12 +59,9 @@ describe('fila justa entre clientes', () => {
     const lote = await cliente('lote');
     const avulso = await cliente('avulso');
     await enfileirar(lote, 20);
-    await new Promise((r) => setTimeout(r, 5)); // o avulso chega depois de todo o lote
     await enfileirar(avulso, 1);
 
-    const donos = await pegar(3);
-    expect(donos.indexOf(avulso)).toBeLessThanOrEqual(1);
-    expect(donos.filter((d) => d === avulso)).toHaveLength(1);
+    expect(await pegar(3)).toEqual([lote, avulso, lote]);
   });
 
   it('dois clientes com fila: as pegas alternam e, dentro do cliente, sai o mais antigo', async () => {
@@ -106,6 +103,18 @@ describe('fila justa entre clientes', () => {
     const segundo = (await claimJob({ db }, 60_000))!;
     expect(primeiro.client_id).toBe(b);
     expect(segundo).toMatchObject({ id: caiu, attempts: 2, status: 'running' });
+  });
+
+  it('trabalho esperando nova tentativa (run_after no futuro) não ganha a vez nem trava o rodízio', async () => {
+    const a = await cliente('a');
+    const b = await cliente('b');
+    const [esperando] = await enfileirar(a, 1);
+    await db.query("UPDATE jobs SET run_after = now() + interval '1 hour' WHERE id = $1", [esperando]);
+    const [pronto] = await enfileirar(b, 1);
+    expect((await claimJob({ db }, 60_000))!.id).toBe(pronto);
+    expect(await claimJob({ db }, 60_000)).toBeUndefined();
+    const { rows } = await db.query('SELECT 1 FROM job_client_turns WHERE client_id = $1', [a]);
+    expect(rows).toHaveLength(0);
   });
 
   it('duas réplicas pegando juntas nunca levam o mesmo trabalho', async () => {

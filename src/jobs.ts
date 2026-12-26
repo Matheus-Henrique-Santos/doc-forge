@@ -137,8 +137,9 @@ function agendarWebhooks(evento: string, rastreio = 'j.traceparent'): string {
  *
  * Fila justa: o trabalho vem do cliente atendido há mais tempo (job_client_turns; quem nunca foi atendido entra
  * primeiro) e, dentro dele, do mais antigo. A vez do cliente é gravada na mesma instrução: com dois clientes na fila
- * as pegas alternam, e quem despeja centenas de renders não segura o documento avulso de outro. Duas réplicas que
- * pegam no mesmo instante podem atender o mesmo cliente uma vez cada (leem a mesma vez); a seguinte já vai para o outro.
+ * as pegas alternam, e quem despeja centenas de renders não segura o documento avulso de outro. Com várias réplicas o
+ * rodízio é aproximado: as que pegam no mesmo instante leem a mesma vez e podem atender o mesmo cliente uma vez cada
+ * (nunca o mesmo trabalho); as pegas seguintes já vão para os outros clientes.
  */
 export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise<JobRow | undefined> {
   const { rows } = await deps.db.query<JobRow>(
@@ -158,7 +159,8 @@ export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise
      vez AS (
        INSERT INTO job_client_turns (client_id, last_claimed_at)
        SELECT client_id, clock_timestamp() FROM pego
-       ON CONFLICT (client_id) DO UPDATE SET last_claimed_at = EXCLUDED.last_claimed_at)
+       ON CONFLICT (client_id) DO UPDATE
+         SET last_claimed_at = GREATEST(job_client_turns.last_claimed_at, EXCLUDED.last_claimed_at))
      SELECT * FROM pego`,
     [leaseMs, MAX_ATTEMPTS],
   );
