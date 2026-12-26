@@ -147,4 +147,40 @@ describe('fila justa entre clientes', () => {
     expect(r2).toHaveLength(1);
     expect(r2[0]!.t.getTime()).toBeGreaterThan(r1[0]!.t.getTime());
   });
+
+  it('a pega trava só o trabalho que leva: com ela aberta, a outra réplica trava na hora todos os outros', async () => {
+    const a = await cliente('a');
+    const b = await cliente('b');
+    const todos = [...(await enfileirar(a, 3)), ...(await enfileirar(b, 3))];
+
+    const aberta = await db.connect();
+    const outra = await outraReplica.connect();
+    try {
+      await aberta.query('BEGIN');
+      const pego = (await claimJob({ db: aberta as unknown as Db }, 60_000))!;
+      expect(pego.client_id).toBe(a);
+      // NOWAIT: qualquer outra linha travada pela pega ainda aberta derrubaria esta consulta na hora
+      const { rows } = await outra.query('SELECT id FROM jobs WHERE id = ANY ($1::uuid[]) AND id <> $2 FOR UPDATE NOWAIT', [
+        todos,
+        pego.id,
+      ]);
+      expect(rows).toHaveLength(todos.length - 1);
+    } finally {
+      await aberta.query('ROLLBACK');
+      aberta.release();
+      outra.release();
+    }
+  });
+
+  it('cliente sem trabalho pronto é pulado sem ganhar vez, e o seguinte é atendido', async () => {
+    const vazio = await cliente('vazio');
+    const ocupado = await cliente('ocupado');
+    const comFila = await cliente('com fila');
+    await enfileirar(ocupado, 1);
+    expect((await claimJob({ db }, 60_000))!.client_id).toBe(ocupado); // running com lease válida: não está pronto
+    const [pronto] = await enfileirar(comFila, 1);
+    expect((await claimJob({ db }, 60_000))!.id).toBe(pronto);
+    const { rows } = await db.query('SELECT 1 FROM job_client_turns WHERE client_id = $1', [vazio]);
+    expect(rows).toHaveLength(0);
+  });
 });
