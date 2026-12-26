@@ -205,4 +205,11 @@ describe('fila justa entre clientes', () => {
     expect(await pegar(2)).toEqual([primeiro, segundo]);
   });
 
+  it('cliente cuja única pendência é uma lease vencida também é achado e pego', async () => {
+    const a = await cliente('a');
+    const [caiu] = await enfileirar(a, 1);
+    expect((await claimJob({ db }, 60_000))!.id).toBe(caiu);
+    await db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", [caiu]);
+    expect(await claimJob({ db }, 60_000)).toMatchObject({ id: caiu, attempts: 2, status: 'running' });
+  });
 });
