@@ -77,6 +77,14 @@ describe('configuração', () => {
     expect(c.SIGNED_URL_TTL).toBe(900);
   });
 
+  it('WORKER_PREWARM: ligado por padrão; false ou 0 desliga', () => {
+    expect(loadConfig(base).WORKER_PREWARM).toBe(true);
+    expect(loadConfig({ ...base, WORKER_PREWARM: '' }).WORKER_PREWARM).toBe(true);
+    expect(loadConfig({ ...base, WORKER_PREWARM: 'false' }).WORKER_PREWARM).toBe(false);
+    expect(loadConfig({ ...base, WORKER_PREWARM: '0' }).WORKER_PREWARM).toBe(false);
+    expect(() => loadConfig({ ...base, WORKER_PREWARM: 'talvez' })).toThrow();
+  });
+
   it('recusa DEV_SEED em produção', () => {
     expect(() => loadConfig({ ...base, DEV_SEED: 'true', APP_ENV: 'production' })).toThrow(/DEV_SEED=true é recusado/);
     expect(loadConfig({ ...base, DEV_SEED: 'true', APP_ENV: 'local' }).DEV_SEED).toBe(true);

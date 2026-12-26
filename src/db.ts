@@ -57,3 +57,41 @@ export async function ping(db: Db): Promise<boolean> {
     return false;
   }
 }
+
+/** Chaves das travas consultivas das varreduras (a 728391 é a das migrations). */
+export const LOCK_RETENTION_SWEEP = 728392;
+export const LOCK_ORPHAN_SWEEP = 728393;
+
+/**
+ * Roda `fn` só se conseguir a trava consultiva `chave` (pg_try_advisory_lock, de sessão): com várias réplicas, só
+ * uma varre por vez e as outras pulam a rodada (`{ ran: false }`) sem esperar. A trava fica numa conexão separada
+ * enquanto `fn` usa o pool à vontade; se essa conexão cair, o banco solta a trava sozinho.
+ */
+export async function withTryAdvisoryLock<T>(db: Db, chave: number, fn: () => Promise<T>): Promise<{ ran: true; value: T } | { ran: false }> {
+  const cliente = await db.connect();
+  // Só a conexão cuja consulta da trava falhou é descartada (fechá-la solta a trava no banco); um erro de `fn`
+  // depois do unlock devolve ao pool uma conexão saudável.
+  let quebrada = false;
+  try {
+    let ok = false;
+    try {
+      const { rows } = await cliente.query<{ ok: boolean }>('SELECT pg_try_advisory_lock($1) AS ok', [chave]);
+      ok = rows[0]?.ok === true;
+    } catch (erro) {
+      quebrada = true;
+      throw erro;
+    }
+    if (!ok) return { ran: false };
+    try {
+      return { ran: true, value: await fn() };
+    } finally {
+      try {
+        await cliente.query('SELECT pg_advisory_unlock($1)', [chave]);
+      } catch {
+        quebrada = true;
+      }
+    }
+  } finally {
+    cliente.release(quebrada);
+  }
+}

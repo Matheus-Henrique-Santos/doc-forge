@@ -113,6 +113,7 @@ export async function buildApp(
         templateTimeoutMs: config.TEMPLATE_TIMEOUT_MS,
         maxMemoryMb: config.WORKER_MAX_MEMORY_MB,
         queueTimeoutMs: config.WORKER_QUEUE_TIMEOUT_MS,
+        prewarm: config.WORKER_PREWARM,
         metrics,
         log: app.log,
       }),

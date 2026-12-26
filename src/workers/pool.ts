@@ -16,6 +16,8 @@ export interface WorkerPoolOptions {
   maxMemoryMb?: number;
   /** Tempo máximo esperando uma thread livre; passou disso → a tarefa sai da fila com 503 workers_busy. */
   queueTimeoutMs?: number;
+  /** Cria as `threads` já na montagem do pool, em vez de no 1º pedido (padrão: sob demanda). */
+  prewarm?: boolean;
   /** Tarefas por resultado, duração, threads ocupadas e fila em docforge_worker_*. */
   metrics?: Metrics;
   /** Tarefa interrompida (tempo, memória, thread que caiu) vira uma linha de aviso com o trace_id do pedido. */
@@ -173,6 +175,8 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
       }
     });
     worker.on('exit', (codigo) => {
+      // Thread ociosa (ex.: pré-aquecida) que caiu ao carregar: sem tarefa para levar o erro, fica o aviso.
+      if (!t.atual && codigo !== 0 && !fechando && todos.has(t)) opcoes.log?.warn({ code: codigo }, 'thread de trabalho ociosa saiu; outra sobe no próximo pedido');
       todos.delete(t);
       const i = livres.indexOf(t);
       if (i >= 0) livres.splice(i, 1);
@@ -181,6 +185,16 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
     });
     todos.add(t);
     return t;
+  }
+
+  // Threads criadas já no início (WORKER_PREWARM): o 1º pedido não paga a subida da thread e do código dela.
+  if (opcoes.prewarm) {
+    try {
+      for (let i = 0; i < opcoes.threads; i++) livres.push(criar());
+    } catch (erro) {
+      opcoes.log?.warn({ err: erro }, 'não foi possível pré-aquecer as threads de trabalho; elas sobem no 1º pedido');
+    }
+    for (const t of livres) t.worker.unref();
   }
 
   function despachar(p: Pendente): void {
