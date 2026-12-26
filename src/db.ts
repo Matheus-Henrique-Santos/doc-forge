@@ -1,4 +1,5 @@
 import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 
@@ -16,8 +17,15 @@ export function createPool(url: string): Db {
   return pool;
 }
 
+/**
+ * Marca, na 1ª linha do arquivo, a migration que roda fora de transação: CREATE/DROP INDEX CONCURRENTLY não roda
+ * dentro de uma. O arquivo deve ter UM comando só (vários viram uma transação implícita) e ser seguro de repetir
+ * (IF EXISTS / IF NOT EXISTS): se o processo cair entre o comando e o registro, a próxima subida roda de novo.
+ */
+const SEM_TRANSACAO = /^--\s*sem-transacao\s*$/;
+
 /** Aplica, em ordem e uma única vez, os arquivos migrations/NNN_*.sql. */
-export async function migrate(db: Db): Promise<string[]> {
+export async function migrate(db: Db, pasta = pastaMigrations): Promise<string[]> {
   const cliente = await db.connect();
   try {
     await cliente.query('SELECT pg_advisory_lock(728391)');
@@ -26,11 +34,21 @@ export async function migrate(db: Db): Promise<string[]> {
     );
     const { rows } = await cliente.query<{ name: string }>('SELECT name FROM schema_migrations');
     const aplicadas = new Set(rows.map((r) => r.name));
-    const arquivos = (await readdir(pastaMigrations)).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
+    const arquivos = (await readdir(pasta)).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
     const novas: string[] = [];
     for (const arquivo of arquivos) {
       if (aplicadas.has(arquivo)) continue;
-      const sql = await readFile(pastaMigrations + arquivo, 'utf8');
+      const sql = await readFile(join(pasta, arquivo), 'utf8');
+      if (SEM_TRANSACAO.test(sql.split('\n', 1)[0]!)) {
+        try {
+          await cliente.query(sql);
+        } catch (erro) {
+          throw new Error(`migration ${arquivo} falhou: ${(erro as Error).message}`);
+        }
+        await cliente.query('INSERT INTO schema_migrations (name) VALUES ($1)', [arquivo]);
+        novas.push(arquivo);
+        continue;
+      }
       await cliente.query('BEGIN');
       try {
         await cliente.query(sql);
