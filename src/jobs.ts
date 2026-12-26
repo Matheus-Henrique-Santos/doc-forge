@@ -134,19 +134,32 @@ function agendarWebhooks(evento: string, rastreio = 'j.traceparent'): string {
  * Pega o próximo trabalho: na fila, ou "running" com a lease vencida (o processo que o pegou caiu)
  * e ainda com tentativas sobrando. SKIP LOCKED faz dois workers nunca pegarem o mesmo; cada pega
  * gera um lease_token novo, exigido para concluir.
+ *
+ * Fila justa: o trabalho vem do cliente atendido há mais tempo (job_client_turns; quem nunca foi atendido entra
+ * primeiro) e, dentro dele, do mais antigo. A vez do cliente é gravada na mesma instrução: com dois clientes na fila
+ * as pegas alternam, e quem despeja centenas de renders não segura o documento avulso de outro. Duas réplicas que
+ * pegam no mesmo instante podem atender o mesmo cliente uma vez cada (leem a mesma vez); a seguinte já vai para o outro.
  */
 export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise<JobRow | undefined> {
   const { rows } = await deps.db.query<JobRow>(
-    `UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_token = gen_random_uuid(),
-            locked_until = now() + make_interval(secs => $1::double precision / 1000)
-      WHERE id = (
-        SELECT id FROM jobs
-         WHERE (status = 'queued' AND run_after <= now())
-            OR (status = 'running' AND locked_until < now() AND attempts < $2)
-         ORDER BY run_after, created_at
-         FOR UPDATE SKIP LOCKED
-         LIMIT 1)
-      RETURNING *`,
+    `WITH proximo AS (
+       SELECT j.id FROM jobs j
+         LEFT JOIN job_client_turns t ON t.client_id = j.client_id
+        WHERE (j.status = 'queued' AND j.run_after <= now())
+           OR (j.status = 'running' AND j.locked_until < now() AND j.attempts < $2)
+        ORDER BY t.last_claimed_at NULLS FIRST, j.run_after, j.created_at
+        FOR UPDATE OF j SKIP LOCKED
+        LIMIT 1),
+     pego AS (
+       UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_token = gen_random_uuid(),
+              locked_until = now() + make_interval(secs => $1::double precision / 1000)
+        WHERE id = (SELECT id FROM proximo)
+        RETURNING *),
+     vez AS (
+       INSERT INTO job_client_turns (client_id, last_claimed_at)
+       SELECT client_id, clock_timestamp() FROM pego
+       ON CONFLICT (client_id) DO UPDATE SET last_claimed_at = EXCLUDED.last_claimed_at)
+     SELECT * FROM pego`,
     [leaseMs, MAX_ATTEMPTS],
   );
   return rows[0];
