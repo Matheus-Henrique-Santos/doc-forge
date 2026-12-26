@@ -172,15 +172,37 @@ describe('fila justa entre clientes', () => {
     }
   });
 
-  it('cliente sem trabalho pronto é pulado sem ganhar vez, e o seguinte é atendido', async () => {
-    const vazio = await cliente('vazio');
+  it('cliente sem trabalho pronto (só running de lease válida) é pulado mesmo na frente da vez', async () => {
     const ocupado = await cliente('ocupado');
     const comFila = await cliente('com fila');
-    await enfileirar(ocupado, 1);
-    expect((await claimJob({ db }, 60_000))!.client_id).toBe(ocupado); // running com lease válida: não está pronto
+    const [rodando] = await enfileirar(ocupado, 1);
+    expect((await claimJob({ db }, 60_000))!.id).toBe(rodando);
     const [pronto] = await enfileirar(comFila, 1);
+    // ocupado fica na frente da vez: só a lease válida o impede de ser pego de novo
+    await db.query("UPDATE job_client_turns SET last_claimed_at = now() - interval '1 hour' WHERE client_id = $1", [ocupado]);
+    await db.query('INSERT INTO job_client_turns (client_id, last_claimed_at) VALUES ($1, now())', [comFila]);
     expect((await claimJob({ db }, 60_000))!.id).toBe(pronto);
-    const { rows } = await db.query('SELECT 1 FROM job_client_turns WHERE client_id = $1', [vazio]);
-    expect(rows).toHaveLength(0);
+    expect(await claimJob({ db }, 60_000)).toBeUndefined();
+    const { rows } = await db.query<{ attempts: number }>('SELECT attempts FROM jobs WHERE id = $1', [rodando]);
+    expect(rows[0]!.attempts).toBe(1);
   });
+
+  it('lease vencida sem tentativas sobrando não é pega (vira failed pela varredura)', async () => {
+    const a = await cliente('a');
+    const [esgotado] = await enfileirar(a, 1);
+    await db.query(
+      "UPDATE jobs SET status = 'running', attempts = 3, locked_until = now() - interval '1 second' WHERE id = $1",
+      [esgotado],
+    );
+    expect(await claimJob({ db }, 60_000)).toBeUndefined();
+  });
+
+  it('entre clientes nunca atendidos, o cadastrado antes vai primeiro', async () => {
+    const primeiro = await cliente('primeiro');
+    const segundo = await cliente('segundo');
+    await enfileirar(segundo, 1);
+    await enfileirar(primeiro, 1);
+    expect(await pegar(2)).toEqual([primeiro, segundo]);
+  });
+
 });
