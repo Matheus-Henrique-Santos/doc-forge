@@ -136,20 +136,40 @@ function agendarWebhooks(evento: string, rastreio = 'j.traceparent'): string {
  * gera um lease_token novo, exigido para concluir.
  *
  * Fila justa: o trabalho vem do cliente atendido há mais tempo (job_client_turns; quem nunca foi atendido entra
- * primeiro) e, dentro dele, do mais antigo. A vez do cliente é gravada na mesma instrução: com dois clientes na fila
- * as pegas alternam, e quem despeja centenas de renders não segura o documento avulso de outro. Com várias réplicas o
- * rodízio é aproximado: as que pegam no mesmo instante leem a mesma vez e podem atender o mesmo cliente uma vez cada
- * (nunca o mesmo trabalho); as pegas seguintes já vão para os outros clientes.
+ * primeiro, e entre esses o cadastrado antes) e, dentro dele, do mais antigo. A vez do cliente é gravada na mesma
+ * instrução: com dois clientes na fila as pegas alternam, e quem despeja centenas de renders não segura o documento
+ * avulso de outro. Com várias réplicas o rodízio é aproximado: as que pegam no mesmo instante leem a mesma vez e podem
+ * atender o mesmo cliente uma vez cada (nunca o mesmo trabalho); as pegas seguintes já vão para os outros clientes.
+ *
+ * O cliente é escolhido primeiro: `ativos` salta pelo índice jobs_client_ready só pelos clientes com trabalho
+ * pendente (cadastrados sem trabalho não custam nada), a ordem é só sobre eles, e o LATERAL lê o trabalho pronto mais
+ * antigo de um cliente por vez até achar um livre. Assim a pega não ordena todas as prontas a cada vez e só trava a
+ * linha que leva (o LIMIT de fora para no primeiro cliente com trabalho; ORDER BY que cite p.* travaria um trabalho
+ * de cada cliente). Pronto = queued com run_after vencido, ou running com a lease vencida e tentativas sobrando; nos
+ * dois run_after <= now(): a pega não mexe em run_after e só a nova tentativa (de volta a queued) o põe no futuro.
  */
 export async function claimJob(deps: Pick<Deps, 'db'>, leaseMs: number): Promise<JobRow | undefined> {
   const { rows } = await deps.db.query<JobRow>(
-    `WITH proximo AS (
-       SELECT j.id FROM jobs j
-         LEFT JOIN job_client_turns t ON t.client_id = j.client_id
-        WHERE (j.status = 'queued' AND j.run_after <= now())
-           OR (j.status = 'running' AND j.locked_until < now() AND j.attempts < $2)
-        ORDER BY t.last_claimed_at NULLS FIRST, j.run_after, j.created_at
-        FOR UPDATE OF j SKIP LOCKED
+    `WITH RECURSIVE ativos AS (
+       -- clientes com trabalho pendente, saltando pelo índice jobs_client_ready (um passo por cliente)
+       (SELECT client_id FROM jobs WHERE status IN ('queued', 'running') ORDER BY client_id LIMIT 1)
+       UNION ALL
+       SELECT (SELECT j.client_id FROM jobs j WHERE j.status IN ('queued', 'running') AND j.client_id > a.client_id
+                ORDER BY j.client_id LIMIT 1)
+         FROM ativos a WHERE a.client_id IS NOT NULL),
+     proximo AS (
+       SELECT p.id FROM (
+           SELECT c.id, t.last_claimed_at, c.created_at FROM ativos a JOIN api_clients c ON c.id = a.client_id
+             LEFT JOIN job_client_turns t ON t.client_id = c.id
+            ORDER BY t.last_claimed_at NULLS FIRST, c.created_at, c.id) c
+         CROSS JOIN LATERAL (
+           SELECT j.id FROM jobs j
+            WHERE j.client_id = c.id AND j.status IN ('queued', 'running') AND j.run_after <= now()
+              AND (j.status = 'queued' OR (j.locked_until < now() AND j.attempts < $2))
+            ORDER BY j.run_after, j.created_at
+            LIMIT 1
+            FOR UPDATE OF j SKIP LOCKED) p
+        ORDER BY c.last_claimed_at NULLS FIRST, c.created_at, c.id
         LIMIT 1),
      pego AS (
        UPDATE jobs SET status = 'running', attempts = attempts + 1, lease_token = gen_random_uuid(),

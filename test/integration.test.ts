@@ -72,7 +72,7 @@ beforeAll(async () => {
     MAX_UPLOAD_MB: '1',
   });
   db = createPool(config.DATABASE_URL);
-  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql', '007_job_backoff.sql', '008_job_lease_owner.sql', '009_job_payload_purge.sql', '010_job_traceparent.sql', '011_webhook_traceparent.sql', '012_job_client_turns.sql']);
+  expect(await migrate(db)).toEqual(['001_init.sql', '002_render_source.sql', '003_templates.sql', '004_transform_source.sql', '005_jobs_retention.sql', '006_webhooks.sql', '007_job_backoff.sql', '008_job_lease_owner.sql', '009_job_payload_purge.sql', '010_job_traceparent.sql', '011_webhook_traceparent.sql', '012_job_client_turns.sql', '013_jobs_client_ready.sql']);
   expect(await migrate(db)).toEqual([]);
   const storage = createS3Storage(config);
   await storage.ensureBucket();

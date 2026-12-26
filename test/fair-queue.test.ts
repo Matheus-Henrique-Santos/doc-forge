@@ -147,4 +147,69 @@ describe('fila justa entre clientes', () => {
     expect(r2).toHaveLength(1);
     expect(r2[0]!.t.getTime()).toBeGreaterThan(r1[0]!.t.getTime());
   });
+
+  it('a pega trava só o trabalho que leva: com ela aberta, a outra réplica trava na hora todos os outros', async () => {
+    const a = await cliente('a');
+    const b = await cliente('b');
+    const todos = [...(await enfileirar(a, 3)), ...(await enfileirar(b, 3))];
+
+    const aberta = await db.connect();
+    const outra = await outraReplica.connect();
+    try {
+      await aberta.query('BEGIN');
+      const pego = (await claimJob({ db: aberta as unknown as Db }, 60_000))!;
+      expect(pego.client_id).toBe(a);
+      // NOWAIT: qualquer outra linha travada pela pega ainda aberta derrubaria esta consulta na hora
+      const { rows } = await outra.query('SELECT id FROM jobs WHERE id = ANY ($1::uuid[]) AND id <> $2 FOR UPDATE NOWAIT', [
+        todos,
+        pego.id,
+      ]);
+      expect(rows).toHaveLength(todos.length - 1);
+    } finally {
+      await aberta.query('ROLLBACK');
+      aberta.release();
+      outra.release();
+    }
+  });
+
+  it('cliente sem trabalho pronto (só running de lease válida) é pulado mesmo na frente da vez', async () => {
+    const ocupado = await cliente('ocupado');
+    const comFila = await cliente('com fila');
+    const [rodando] = await enfileirar(ocupado, 1);
+    expect((await claimJob({ db }, 60_000))!.id).toBe(rodando);
+    const [pronto] = await enfileirar(comFila, 1);
+    // ocupado fica na frente da vez: só a lease válida o impede de ser pego de novo
+    await db.query("UPDATE job_client_turns SET last_claimed_at = now() - interval '1 hour' WHERE client_id = $1", [ocupado]);
+    await db.query('INSERT INTO job_client_turns (client_id, last_claimed_at) VALUES ($1, now())', [comFila]);
+    expect((await claimJob({ db }, 60_000))!.id).toBe(pronto);
+    expect(await claimJob({ db }, 60_000)).toBeUndefined();
+    const { rows } = await db.query<{ attempts: number }>('SELECT attempts FROM jobs WHERE id = $1', [rodando]);
+    expect(rows[0]!.attempts).toBe(1);
+  });
+
+  it('lease vencida sem tentativas sobrando não é pega (vira failed pela varredura)', async () => {
+    const a = await cliente('a');
+    const [esgotado] = await enfileirar(a, 1);
+    await db.query(
+      "UPDATE jobs SET status = 'running', attempts = 3, locked_until = now() - interval '1 second' WHERE id = $1",
+      [esgotado],
+    );
+    expect(await claimJob({ db }, 60_000)).toBeUndefined();
+  });
+
+  it('entre clientes nunca atendidos, o cadastrado antes vai primeiro', async () => {
+    const primeiro = await cliente('primeiro');
+    const segundo = await cliente('segundo');
+    await enfileirar(segundo, 1);
+    await enfileirar(primeiro, 1);
+    expect(await pegar(2)).toEqual([primeiro, segundo]);
+  });
+
+  it('cliente cuja única pendência é uma lease vencida também é achado e pego', async () => {
+    const a = await cliente('a');
+    const [caiu] = await enfileirar(a, 1);
+    expect((await claimJob({ db }, 60_000))!.id).toBe(caiu);
+    await db.query("UPDATE jobs SET locked_until = now() - interval '1 second' WHERE id = $1", [caiu]);
+    expect(await claimJob({ db }, 60_000)).toMatchObject({ id: caiu, attempts: 2, status: 'running' });
+  });
 });
