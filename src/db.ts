@@ -110,10 +110,21 @@ export const LOCK_ORPHAN_SWEEP = 728393;
  * uma varre por vez e as outras pulam a rodada (`{ ran: false }`) sem esperar. A trava fica numa conexão separada
  * enquanto `fn` usa o pool à vontade; se essa conexão cair, o banco solta a trava sozinho.
  */
-export async function withTryAdvisoryLock<T>(db: Db, chave: number, fn: () => Promise<T>): Promise<{ ran: true; value: T } | { ran: false }> {
+export async function withTryAdvisoryLock<T>(
+  db: Db,
+  chave: number,
+  fn: (perdida: AbortSignal) => Promise<T>,
+): Promise<{ ran: true; value: T; lost: boolean } | { ran: false }> {
   const cliente = await db.connect();
-  // Só a conexão cuja consulta da trava falhou é descartada (fechá-la solta a trava no banco); um erro de `fn`
-  // depois do unlock devolve ao pool uma conexão saudável.
+  // A trava vive na sessão desta conexão: se ela cai (pg_terminate_backend, failover, rede), a trava some no banco
+  // e outra réplica pode começar a varrer. `perdida` avisa quem está varrendo para parar antes do próximo lote; o
+  // ouvinte de 'error' também impede que a queda de uma conexão emprestada derrube o processo.
+  const perda = new AbortController();
+  const aoPerder = () => perda.abort();
+  cliente.on('error', aoPerder);
+  cliente.on('end', aoPerder);
+  // Só a conexão cuja consulta da trava falhou (ou que caiu) é descartada (fechá-la solta a trava no banco); um erro
+  // de `fn` depois do unlock devolve ao pool uma conexão saudável.
   let quebrada = false;
   try {
     let ok = false;
@@ -126,15 +137,20 @@ export async function withTryAdvisoryLock<T>(db: Db, chave: number, fn: () => Pr
     }
     if (!ok) return { ran: false };
     try {
-      return { ran: true, value: await fn() };
+      const value = await fn(perda.signal);
+      return { ran: true, value, lost: perda.signal.aborted };
     } finally {
-      try {
-        await cliente.query('SELECT pg_advisory_unlock($1)', [chave]);
-      } catch {
-        quebrada = true;
+      if (!perda.signal.aborted) {
+        try {
+          await cliente.query('SELECT pg_advisory_unlock($1)', [chave]);
+        } catch {
+          quebrada = true;
+        }
       }
     }
   } finally {
-    cliente.release(quebrada);
+    cliente.off('error', aoPerder);
+    cliente.off('end', aoPerder);
+    cliente.release(quebrada || perda.signal.aborted);
   }
 }
