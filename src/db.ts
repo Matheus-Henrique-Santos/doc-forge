@@ -7,8 +7,27 @@ export type Db = pg.Pool;
 
 const pastaMigrations = fileURLToPath(new URL('../migrations/', import.meta.url));
 
-export function createPool(url: string): Db {
-  const pool = new pg.Pool({ connectionString: url, max: 10 });
+export interface PoolOptions {
+  /** statement_timeout de cada conexão, em ms: consulta presa é cancelada pelo banco e a conexão volta ao pool. 0 ou ausente = sem prazo. */
+  statementTimeoutMs?: number;
+  /** idle_in_transaction_session_timeout, em ms: transação esquecida aberta não segura travas para sempre. 0 ou ausente = sem prazo. */
+  idleInTransactionTimeoutMs?: number;
+}
+
+/** Pool com as opções de prazo lidas da configuração (DB_STATEMENT_TIMEOUT_MS, DB_IDLE_IN_TRANSACTION_TIMEOUT_MS). */
+export function poolOptions(config: { DB_STATEMENT_TIMEOUT_MS: number; DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: number }): PoolOptions {
+  return { statementTimeoutMs: config.DB_STATEMENT_TIMEOUT_MS, idleInTransactionTimeoutMs: config.DB_IDLE_IN_TRANSACTION_TIMEOUT_MS };
+}
+
+export function createPool(url: string, opcoes: PoolOptions = {}): Db {
+  // Os prazos vão nos parâmetros de abertura da conexão: valem para toda consulta dela, sem SET por consulta, e o
+  // RESET das migrations volta para eles. 0 não é enviado (fica o padrão do banco, sem prazo).
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: 10,
+    ...(opcoes.statementTimeoutMs ? { statement_timeout: opcoes.statementTimeoutMs } : {}),
+    ...(opcoes.idleInTransactionTimeoutMs ? { idle_in_transaction_session_timeout: opcoes.idleInTransactionTimeoutMs } : {}),
+  });
   // Banco reiniciado ou conexão encerrada por ele: sem quem ouça o erro, o Node derruba o processo inteiro. O
   // pool descarta a conexão sozinho e abre outra na próxima consulta; as em uso devolvem o erro a quem consulta.
   const avisar = (erro: Error) => console.error(`banco: conexão perdida (${erro.message})`);
@@ -46,10 +65,17 @@ async function descartarIndicesInvalidos(cliente: pg.PoolClient, sql: string): P
   return citados;
 }
 
-/** Aplica, em ordem e uma única vez, os arquivos migrations/NNN_*.sql. */
+/**
+ * Aplica, em ordem e uma única vez, os arquivos migrations/NNN_*.sql. Roda sem o prazo de consulta do pool: a espera
+ * pela trava enquanto outra réplica migra e um CREATE INDEX CONCURRENTLY numa tabela grande podem levar minutos. A
+ * conexão volta ao pool com o prazo normal (RESET).
+ */
 export async function migrate(db: Db, pasta = pastaMigrations): Promise<string[]> {
   const cliente = await db.connect();
+  let semPrazo = false;
   try {
+    await cliente.query('SET statement_timeout = 0');
+    semPrazo = true;
     await cliente.query('SELECT pg_advisory_lock(728391)');
     await cliente.query(
       'CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())',
@@ -88,7 +114,10 @@ export async function migrate(db: Db, pasta = pastaMigrations): Promise<string[]
     return novas;
   } finally {
     await cliente.query('SELECT pg_advisory_unlock(728391)').catch(() => undefined);
-    cliente.release();
+    // Sem o RESET a conexão voltaria ao pool sem prazo; se ele falhar, ela é descartada.
+    let quebrada = false;
+    if (semPrazo) await cliente.query('RESET statement_timeout').catch(() => (quebrada = true));
+    cliente.release(quebrada);
   }
 }
 

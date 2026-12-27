@@ -15,6 +15,7 @@ Gerar PDF bonito é um problema repetido em todo projeto. Bibliotecas como o dom
 | Runtime | Node 24 LTS + TypeScript (strict) | Mesma base do renderizador (Playwright/Chromium) das próximas fases |
 | HTTP | Fastify 5 + zod 4 | Rápido, validação tipada de ponta a ponta |
 | Banco | PostgreSQL 17, migrations SQL versionadas | Metadados, clientes e (depois) jobs |
+| Prazos no banco | Toda conexão abre com `statement_timeout` (`DB_STATEMENT_TIMEOUT_MS`, padrão 30 s) e `idle_in_transaction_session_timeout` (`DB_IDLE_IN_TRANSACTION_TIMEOUT_MS`, padrão 60 s); 0 desliga. A contagem das filas do `/metrics` tem o prazo do scrape (1,5 s) no próprio banco; as migrations rodam sem prazo (esperam a outra réplica e um `CREATE INDEX CONCURRENTLY` longo) | Consulta presa (tabela travada, banco lento) é cancelada pelo banco e devolve a conexão ao pool, em vez de esgotar as 10 conexões enquanto o app já desistiu |
 | Arquivos | S3-compatível (RustFS local; em produção, qualquer S3) com URL assinada | O arquivo não passa pela API no download; expira sozinho |
 | Autenticação | `Authorization: Bearer df_…`, guardada só como SHA-256, com escopos | Multi-cliente sem sessão; chave vazada é revogada sem afetar os outros |
 | Tipo de arquivo | Conferido pelo conteúdo (magic bytes), não pelo nome | `nota.pdf` com HTML dentro é recusado (415) |
@@ -192,7 +193,7 @@ Toda resposta de erro é `application/problem+json` com `status`, `code` (estáv
 |---|---|---|
 | `docforge_jobs_total` | `kind` (render), `result` (succeeded, retry, lease_lost, lease_expired ou o `code` do erro, ex.: `render_timeout`) | Tentativas de trabalho da fila por resultado |
 | `docforge_job_duration_seconds` | `kind`, `outcome` (succeeded, failed, retry, lease_lost) | Duração de cada tentativa |
-| `docforge_job_queue` | `state` (due, scheduled, running) | Trabalhos no banco (cache de 5 s, prazo de 1,5 s). Toda réplica vê o mesmo valor: use `max`, não `sum` |
+| `docforge_job_queue` | `state` (due, scheduled, running) | Trabalhos no banco (cache de 5 s, prazo de 1,5 s, aplicado também no banco). Toda réplica vê o mesmo valor: use `max`, não `sum` |
 | `docforge_job_queue_oldest_due_seconds`, `docforge_queue_up` | — | Espera do trabalho vencido mais antigo; 0 se a leitura das filas falhou |
 | `docforge_webhook_queue` | `state` (due, scheduled) | Entregas de webhook pendentes no banco |
 | `docforge_worker_threads` | `state` (busy, idle, max) | Threads de trabalho deste processo |

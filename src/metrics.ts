@@ -1,6 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { collectDefaultMetrics, Counter, Gauge, Histogram, Registry } from 'prom-client';
+import type pg from 'pg';
 import type { Db } from './db.js';
 
 /**
@@ -43,6 +44,15 @@ const TIMEOUT_FILA_MS = 1500;
 
 /** Conexão pendurada em TCP morto pode nunca responder: depois disso a consulta presa é abandonada. */
 const ABANDONAR_CONSULTA_MS = 30_000;
+
+interface LinhaFilas {
+  jobs_due: string;
+  jobs_scheduled: string;
+  jobs_running: string;
+  jobs_oldest: number | null;
+  webhooks_due: string;
+  webhooks_scheduled: string;
+}
 
 interface Filas {
   em: number;
@@ -144,6 +154,7 @@ export function createMetrics(opcoes: { db?: Db; defaults?: boolean; queueTimeou
     let consulta: Promise<Filas> | null = null;
     let consultaDesde = 0;
     const prazo = opcoes.queueTimeoutMs ?? TIMEOUT_FILA_MS;
+    const prazoNoBanco = Math.max(1, Math.trunc(prazo));
     // Todos os medidores das filas saem de uma consulta só (o scrape chama os collect() ao mesmo tempo). Uma consulta
     // presa não é repetida a cada scrape: os seguintes esperam a mesma, até o prazo, sem empilhar conexões.
     const ler = async (): Promise<Filas> => {
@@ -152,24 +163,20 @@ export function createMetrics(opcoes: { db?: Db; defaults?: boolean; queueTimeou
       if (!consulta) consultaDesde = Date.now();
       const atual = (consulta ??= (async () => {
         // Cada subconsulta usa um índice parcial (jobs_due, jobs_running_lease, webhook_deliveries_due): só pendentes,
-        // sem varrer o histórico de trabalhos e entregas.
-        const { rows } = await db.query<{
-          jobs_due: string;
-          jobs_scheduled: string;
-          jobs_running: string;
-          jobs_oldest: number | null;
-          webhooks_due: string;
-          webhooks_scheduled: string;
-        }>(
-          `SELECT (SELECT count(*) FROM jobs WHERE status = 'queued' AND run_after <= now()) AS jobs_due,
+        // sem varrer o histórico de trabalhos e entregas. O SET LOCAL dá à contagem o mesmo prazo do scrape no banco:
+        // tabela travada ou banco lento → o banco cancela e a conexão volta ao pool, em vez de seguir presa depois que
+        // o scrape desistiu. As duas instruções vão numa mensagem só (transação implícita): o prazo acaba com ela.
+        const resultados = (await db.query(
+          `SET LOCAL statement_timeout = ${prazoNoBanco};
+           SELECT (SELECT count(*) FROM jobs WHERE status = 'queued' AND run_after <= now()) AS jobs_due,
                   (SELECT count(*) FROM jobs WHERE status = 'queued' AND run_after > now()) AS jobs_scheduled,
                   (SELECT count(*) FROM jobs WHERE status = 'running') AS jobs_running,
                   (SELECT EXTRACT(EPOCH FROM now() - min(run_after))::float8 FROM jobs
                     WHERE status = 'queued' AND run_after <= now()) AS jobs_oldest,
                   (SELECT count(*) FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= now()) AS webhooks_due,
                   (SELECT count(*) FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at > now()) AS webhooks_scheduled`,
-        );
-        const l = rows[0]!;
+        )) as unknown as [unknown, pg.QueryResult<LinhaFilas>];
+        const l = resultados[1].rows[0]!;
         lido = {
           em: Date.now(),
           jobsDue: Number(l.jobs_due),

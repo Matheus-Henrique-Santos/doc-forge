@@ -14,6 +14,10 @@ const esquema = z.object({
   HOST: z.string().default('0.0.0.0'),
   APP_ENV: z.enum(['local', 'test', 'production']).default('production'),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL é obrigatória'),
+  /** Prazo de cada consulta no banco (statement_timeout da conexão); estourou → o banco cancela. 0 desliga. As migrations rodam sem prazo. */
+  DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(30_000),
+  /** Transação aberta e parada há mais que isso → o banco encerra a conexão e solta as travas dela. 0 desliga. */
+  DB_IDLE_IN_TRANSACTION_TIMEOUT_MS: z.coerce.number().int().min(0).max(3_600_000).default(60_000),
   AUTO_MIGRATE: booleano,
   DEV_SEED: booleano,
   S3_ENDPOINT: z.url('S3_ENDPOINT deve ser uma URL'),
