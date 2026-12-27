@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createMetrics } from '../src/metrics.js';
 import { ProblemError } from '../src/problem.js';
 import type { Logger } from '../src/tracing.js';
-import { createWorkerPool, type WorkerPool } from '../src/workers/pool.js';
+import { createWorkerPool, imagensParaTransferir, type WorkerPool } from '../src/workers/pool.js';
 import { pngLiso } from './support/png.js';
 
 const abertos: WorkerPool[] = [];
@@ -226,5 +226,65 @@ describe('rastreio e métricas das threads', () => {
     await naFila;
     await espera(20);
     expect(p.stats()).toMatchObject({ busy: 0, queued: 0 });
+  });
+});
+
+describe('imagens vão para a thread sem cópia', () => {
+  /** PNG num ArrayBuffer só dele, como o que o storage devolve para arquivos maiores que um bloco do pool do Node. */
+  const dona = (largura: number, altura: number): Buffer => {
+    const png = pngLiso(largura, altura);
+    const propria = new Uint8Array(png.byteLength);
+    propria.set(png);
+    return Buffer.from(propria.buffer);
+  };
+  const opcoes = { pageSize: 'fit' as const, margin: 0 };
+
+  it('imagem dona do buffer vai por transferência: quem chamou fica com os bytes vazios', async () => {
+    const p = pool();
+    const bytes = dona(400, 300);
+    expect(bytes.byteLength).toBeGreaterThan(0);
+    const { pdf, pages } = await p.imagesToPdf([{ bytes, type: 'image/png', label: 'A foto' }], opcoes);
+    expect(pages).toBe(1);
+    expect((await PDFDocument.load(pdf)).getPageCount()).toBe(1);
+    expect(bytes.byteLength).toBe(0); // desanexado: a memória foi para a thread, não copiada
+    expect(bytes.buffer.byteLength).toBe(0);
+  });
+
+  it('Buffer pequeno do pool do Node é copiado: os vizinhos no mesmo bloco ficam intactos', async () => {
+    const p = pool();
+    const pequena = Buffer.from(pngLiso(2, 2)); // < 4 KB: mora num bloco compartilhado do pool
+    const vizinho = Buffer.from('vizinho intacto');
+    expect(pequena.buffer).toBe(vizinho.buffer); // mesmo bloco de memória
+    const tamanho = pequena.byteLength;
+    expect((await p.imagesToPdf([{ bytes: pequena, type: 'image/png', label: 'O ícone' }], opcoes)).pages).toBe(1);
+    expect(vizinho.toString()).toBe('vizinho intacto');
+    expect(pequena.byteLength).toBe(tamanho);
+    expect(pequena.buffer.byteLength).toBeGreaterThan(0);
+  });
+
+  it('fatia de um buffer maior é copiada e o buffer de origem segue inteiro', () => {
+    const origem = Buffer.concat([Buffer.alloc(16, 1), dona(10, 10), Buffer.alloc(16, 2)]);
+    const fatia = origem.subarray(16, origem.byteLength - 16);
+    const { imagens, transferir } = imagensParaTransferir([{ bytes: fatia, type: 'image/png', label: 'A fatia' }]);
+    expect(transferir).toHaveLength(1);
+    expect(transferir[0]).not.toBe(origem.buffer);
+    expect(imagens[0]!.bytes.equals(fatia)).toBe(true);
+    expect(imagens[0]!.bytes.buffer).toBe(transferir[0]);
+  });
+
+  it('a mesma imagem duas vezes no pedido vira 2 páginas, sem erro de transferência repetida', async () => {
+    const p = pool();
+    const imagem = { bytes: dona(60, 40), type: 'image/png' as const, label: 'A foto' };
+    expect(imagensParaTransferir([imagem, imagem]).transferir).toHaveLength(1);
+    expect((await p.imagesToPdf([imagem, imagem], opcoes)).pages).toBe(2);
+  });
+
+  it('imagem já entregue a outra tarefa: o pedido falha e a thread segue atendendo', async () => {
+    const p = pool({ threads: 1 });
+    const imagem = { bytes: dona(60, 40), type: 'image/png' as const, label: 'A foto' };
+    await p.imagesToPdf([imagem], opcoes);
+    await expect(p.imagesToPdf([imagem], opcoes)).rejects.toThrow();
+    expect(p.stats()).toMatchObject({ busy: 0, queued: 0 });
+    expect(await p.renderTemplate('{{a}}', '', { a: 'ok' })).toBe('ok');
   });
 });

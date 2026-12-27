@@ -30,6 +30,10 @@ export interface TaskContext {
 }
 
 export interface WorkerPool {
+  /**
+   * As imagens passam para a thread por transferência, sem cópia: depois da chamada os bytes de quem chamou ficam
+   * vazios (ArrayBuffer desanexado) e não devem ser usados. Imagem que divide memória com outros Buffers é copiada antes.
+   */
   imagesToPdf(imagens: ImageInput[], opcoes: { pageSize: PageSize; margin: number }, contexto?: TaskContext): Promise<{ pdf: Buffer; pages: number }>;
   renderTemplate(html: string, css: string, dados: unknown, contexto?: TaskContext): Promise<string>;
   /** Threads ocupadas/livres e tarefas esperando, para as métricas. */
@@ -57,6 +61,8 @@ const EXEC_ARGV = DO_FONTE
 
 interface Pendente {
   tarefa: Tarefa;
+  /** Memória que vai junto da tarefa por transferência (postMessage com transferList), sem cópia. */
+  transferir: ArrayBuffer[];
   trecho: Trace;
   desde: number;
   timeoutMs: number | null;
@@ -75,6 +81,32 @@ interface Trabalhador {
 }
 
 const comoBuffer = (bytes: Uint8Array): Buffer => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+/**
+ * Prepara as imagens para irem à thread sem a cópia do postMessage. A imagem dona do ArrayBuffer inteiro vai como está,
+ * por transferência. A que divide memória (Buffer pequeno do pool do Node, fatia de um buffer maior) é copiada uma vez
+ * para um buffer próprio: transferir a memória dela desanexaria os outros Buffers do processo que vivem no mesmo bloco.
+ * A mesma imagem repetida entra uma vez só na lista (transferir duas vezes o mesmo ArrayBuffer é DataCloneError).
+ */
+export function imagensParaTransferir(imagens: ImageInput[]): { imagens: ImageInput[]; transferir: ArrayBuffer[] } {
+  const transferir = new Set<ArrayBuffer>();
+  const saida = imagens.map((imagem) => {
+    const bytes: unknown = imagem.bytes;
+    // Entrada fora do formato segue como veio: a thread acusa o erro, com a pilha e o trace_id, como antes.
+    if (!(bytes instanceof Uint8Array)) return imagem;
+    const memoria = bytes.buffer;
+    const dona = memoria instanceof ArrayBuffer && bytes.byteOffset === 0 && bytes.byteLength === memoria.byteLength;
+    if (dona) {
+      transferir.add(memoria);
+      return imagem;
+    }
+    const copia = new Uint8Array(bytes.byteLength);
+    copia.set(bytes);
+    transferir.add(copia.buffer);
+    return { ...imagem, bytes: comoBuffer(copia) };
+  });
+  return { imagens: saida, transferir: [...transferir] };
+}
 
 export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
   const maxMemoryMb = opcoes.maxMemoryMb ?? 512;
@@ -225,7 +257,16 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
         bombear();
       }, p.timeoutMs);
     }
-    t.worker.postMessage(p.tarefa);
+    try {
+      t.worker.postMessage(p.tarefa, p.transferir);
+    } catch (erro) {
+      // Mensagem que não pôde ser enviada (ex.: memória já desanexada): a tarefa falha e a thread segue livre.
+      entregar(t, { erro: erro instanceof Error ? erro : new Error(String(erro)) });
+      if (todos.has(t)) {
+        livres.push(t);
+        bombear();
+      }
+    }
   }
 
   function bombear(): void {
@@ -238,6 +279,7 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
     contexto: TaskContext | undefined,
     timeoutMs: number | null = null,
     aoEstourar: (() => ProblemError) | null = null,
+    transferir: ArrayBuffer[] = [],
   ): Promise<T> {
     if (fechando) return Promise.reject(new ProblemError(503, 'shutting_down', 'O serviço está reiniciando. Tente de novo em instantes.', { retryAfterSeconds: 5 }));
     const ocupadas = todos.size - livres.length;
@@ -256,6 +298,7 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
     return new Promise<T>((resolve, reject) => {
       const p: Pendente = {
         tarefa: mensagem,
+        transferir,
         trecho,
         desde: performance.now(),
         timeoutMs,
@@ -291,7 +334,14 @@ export function createWorkerPool(opcoes: WorkerPoolOptions): WorkerPool {
 
   return {
     async imagesToPdf(imagens, { pageSize, margin }, contexto) {
-      const r = await executar<{ pdf: Uint8Array; pages: number }>({ tipo: 'imagesToPdf', imagens, pageSize, margin }, contexto);
+      const entrada = imagensParaTransferir(imagens);
+      const r = await executar<{ pdf: Uint8Array; pages: number }>(
+        { tipo: 'imagesToPdf', imagens: entrada.imagens, pageSize, margin },
+        contexto,
+        null,
+        null,
+        entrada.transferir,
+      );
       return { pdf: comoBuffer(r.pdf), pages: r.pages };
     },
     renderTemplate(html, css, dados, contexto) {

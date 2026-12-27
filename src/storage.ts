@@ -18,6 +18,7 @@ export interface StoredObject {
 
 export interface Storage {
   put(key: string, body: Buffer, contentType: string): Promise<void>;
+  /** Conteúdo do objeto num Buffer que é de quem chamou (pode ser entregue a uma thread por transferência). */
   get(key: string): Promise<Buffer>;
   delete(key: string): Promise<void>;
   /**
@@ -67,7 +68,9 @@ export function createS3Storage(config: Config): Storage {
     },
     async get(key) {
       const resposta = await interno.send(new GetObjectCommand({ Bucket, Key: key }));
-      return Buffer.from(await resposta.Body!.transformToByteArray());
+      // Buffer sobre o próprio array do SDK: Buffer.from(Uint8Array) copiaria o arquivo inteiro de novo.
+      const bytes = await resposta.Body!.transformToByteArray();
+      return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     },
     async delete(key) {
       await interno.send(new DeleteObjectCommand({ Bucket, Key: key }));
