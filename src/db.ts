@@ -24,6 +24,28 @@ export function createPool(url: string): Db {
  */
 const SEM_TRANSACAO = /^--\s*sem-transacao\s*$/;
 
+/**
+ * CREATE INDEX CONCURRENTLY que cai no meio (processo morto, cancelado, deadlock) deixa o índice criado e marcado
+ * INVALID: o banco o mantém a cada escrita mas nunca o usa, e o IF NOT EXISTS da nova tentativa o pula. Antes de
+ * rodar uma migration fora de transação, descarta os índices inválidos deste schema que ela cita (fora dos
+ * comentários), para a nova tentativa criá-los de novo. Índice inválido que ela não cita fica como está. Sem
+ * corrida com outra migration: o runner segura a trava 728391.
+ */
+async function descartarIndicesInvalidos(cliente: pg.PoolClient, sql: string): Promise<string[]> {
+  const semComentarios = sql.replace(/--.*$/gm, '');
+  const { rows } = await cliente.query<{ nome: string }>(
+    `SELECT c.relname AS nome FROM pg_index i
+       JOIN pg_class c ON c.oid = i.indexrelid
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE NOT i.indisvalid AND n.nspname = current_schema()`,
+  );
+  const citados = rows
+    .map((r) => r.nome)
+    .filter((nome) => new RegExp(`(^|[^\\w$])${nome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}($|[^\\w$])`, 'i').test(semComentarios));
+  for (const nome of citados) await cliente.query(`DROP INDEX CONCURRENTLY IF EXISTS ${cliente.escapeIdentifier(nome)}`);
+  return citados;
+}
+
 /** Aplica, em ordem e uma única vez, os arquivos migrations/NNN_*.sql. */
 export async function migrate(db: Db, pasta = pastaMigrations): Promise<string[]> {
   const cliente = await db.connect();
@@ -41,6 +63,9 @@ export async function migrate(db: Db, pasta = pastaMigrations): Promise<string[]
       const sql = await readFile(join(pasta, arquivo), 'utf8');
       if (SEM_TRANSACAO.test(sql.split('\n', 1)[0]!)) {
         try {
+          for (const nome of await descartarIndicesInvalidos(cliente, sql)) {
+            console.warn(`migration ${arquivo}: índice inválido ${nome} (tentativa anterior interrompida) descartado para criar de novo`);
+          }
           await cliente.query(sql);
         } catch (erro) {
           throw new Error(`migration ${arquivo} falhou: ${(erro as Error).message}`);

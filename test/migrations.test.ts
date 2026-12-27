@@ -48,10 +48,30 @@ describe('índices da fila', () => {
       'jobs_client',
       'jobs_client_ready',
       'jobs_due',
+      'jobs_file',
       'jobs_payload_purge',
       'jobs_pkey',
       'jobs_running_lease',
     ]);
+  });
+
+  it('jobs_file é válido e serve à FK ON DELETE SET NULL e ao NOT EXISTS do PDF sem dono', async () => {
+    const { rows } = await db.query<{ indisvalid: boolean; def: string }>(
+      "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) AS def FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'jobs_file'",
+    );
+    expect(rows).toEqual([{ indisvalid: true, def: expect.stringMatching(/\(file_id\) WHERE \(file_id IS NOT NULL\)$/) }]);
+    const cliente = await db.connect();
+    try {
+      // Tabela vazia: força o planejador a mostrar se o índice cabe na consulta, sem depender de estatística.
+      await cliente.query('SET enable_seqscan = off');
+      const { rows: plano } = await cliente.query<{ 'QUERY PLAN': string }>(
+        "EXPLAIN SELECT 1 FROM jobs WHERE file_id = '00000000-0000-0000-0000-000000000001'",
+      );
+      expect(plano.map((r) => r['QUERY PLAN']).join('\n')).toContain('jobs_file');
+    } finally {
+      await cliente.query('RESET enable_seqscan');
+      cliente.release();
+    }
   });
 
   it('rodar de novo não aplica nada', async () => {
@@ -88,6 +108,51 @@ describe('migration fora de transação (-- sem-transacao)', () => {
       await expect(migrate(base, pasta)).rejects.toThrow(/002_idx\.sql falhou: .*transaction block/);
       const { rows } = await base.query('SELECT name FROM schema_migrations ORDER BY name');
       expect(rows.map((r) => r.name)).toEqual(['001_t.sql']);
+    } finally {
+      await base.end();
+    }
+  });
+
+  it('índice inválido que a migration cita (tentativa que caiu) é descartado e criado de novo', async () => {
+    const base = await bancoNovo();
+    try {
+      await base.query("CREATE TABLE t (id int PRIMARY KEY, nome text); INSERT INTO t VALUES (1, 'a'), (2, 'a')");
+      // Repetidos: o CONCURRENTLY falha depois de criar o índice e o deixa INVALID, como quando o processo cai.
+      await expect(base.query('CREATE UNIQUE INDEX CONCURRENTLY t_nome_unico ON t (nome)')).rejects.toThrow(/unique index/);
+      await base.query("UPDATE t SET nome = 'b' WHERE id = 2");
+      const valido = () =>
+        base.query<{ indisvalid: boolean }>(
+          "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 't_nome_unico'",
+        );
+      expect((await valido()).rows).toEqual([{ indisvalid: false }]);
+
+      const pasta = await pastaCom({
+        '001_idx.sql': '-- sem-transacao\nCREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS t_nome_unico ON t (nome);\n',
+      });
+      expect(await migrate(base, pasta)).toEqual(['001_idx.sql']);
+      expect((await valido()).rows).toEqual([{ indisvalid: true }]);
+      await expect(base.query("INSERT INTO t VALUES (3, 'a')")).rejects.toThrow(/t_nome_unico/);
+    } finally {
+      await base.end();
+    }
+  });
+
+  it('índice inválido que a migration não cita (nem só num comentário) fica como está', async () => {
+    const base = await bancoNovo();
+    try {
+      await base.query("CREATE TABLE t (id int PRIMARY KEY, nome text); INSERT INTO t VALUES (1, 'a'), (2, 'a')");
+      await expect(base.query('CREATE UNIQUE INDEX CONCURRENTLY t_nome ON t (nome)')).rejects.toThrow(/unique index/);
+      const pasta = await pastaCom({
+        '001_idx.sql': '-- sem-transacao\n-- não mexe em t_nome\nCREATE INDEX CONCURRENTLY IF NOT EXISTS t_nome_id ON t (nome, id);\n',
+      });
+      expect(await migrate(base, pasta)).toEqual(['001_idx.sql']);
+      const { rows } = await base.query<{ relname: string; indisvalid: boolean }>(
+        "SELECT c.relname, i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname IN ('t_nome', 't_nome_id') ORDER BY 1",
+      );
+      expect(rows).toEqual([
+        { relname: 't_nome', indisvalid: false },
+        { relname: 't_nome_id', indisvalid: true },
+      ]);
     } finally {
       await base.end();
     }
