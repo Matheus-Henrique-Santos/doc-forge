@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { buildApp } from './app.js';
 import { createClient, seedDevClient } from './clients.js';
 import { loadConfig } from './config.js';
-import { createPool, migrate } from './db.js';
+import { createPool, migrate, poolOptions } from './db.js';
 import { DEV_KEY, parseScopes } from './keys.js';
 import { createMetrics, startMetricsServer } from './metrics.js';
 import { createChromiumRenderer } from './render/renderer.js';
@@ -12,7 +12,7 @@ import { createS3Storage } from './storage.js';
 
 async function serve(): Promise<void> {
   const config = loadConfig();
-  const db = createPool(config.DATABASE_URL);
+  const db = createPool(config.DATABASE_URL, poolOptions(config));
   const storage = createS3Storage(config);
   if (config.AUTO_MIGRATE) await migrate(db);
   await storage.ensureBucket();
@@ -55,7 +55,8 @@ async function principal(argv: string[]): Promise<void> {
     case 'serve':
       return serve();
     case 'migrate': {
-      const db = createPool(loadConfig().DATABASE_URL);
+      const config = loadConfig();
+      const db = createPool(config.DATABASE_URL, poolOptions(config));
       const novas = await migrate(db);
       console.log(novas.length ? `aplicadas: ${novas.join(', ')}` : 'nada a aplicar');
       await db.end();
@@ -66,7 +67,8 @@ async function principal(argv: string[]): Promise<void> {
         args: resto,
         options: { name: { type: 'string' }, scopes: { type: 'string', default: 'files:read,files:write' } },
       });
-      const db = createPool(loadConfig().DATABASE_URL);
+      const config = loadConfig();
+      const db = createPool(config.DATABASE_URL, poolOptions(config));
       const { client, key } = await createClient(db, values.name ?? '', parseScopes(values.scopes));
       console.error(`cliente ${client.name} (${client.id}) criado com escopos ${client.scopes.join(', ')}. Guarde a chave: ela não é exibida de novo.`);
       console.log(key);
