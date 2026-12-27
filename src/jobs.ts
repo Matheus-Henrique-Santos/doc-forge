@@ -344,9 +344,11 @@ export type SweepStatus = 'ran' | 'skipped' | 'error';
 export async function runRetentionSweep(deps: Pick<Deps, 'db' | 'storage'>, dias: number, parar: () => boolean, log: LogFn): Promise<SweepStatus> {
   let falhou = false;
   try {
-    const r = await withTryAdvisoryLock(deps.db, LOCK_RETENTION_SWEEP, async () => {
+    const r = await withTryAdvisoryLock(deps.db, LOCK_RETENTION_SWEEP, async (perdida) => {
+      // Trava perdida (a conexão dela caiu): outra réplica pode estar varrendo; para antes do próximo lote.
+      const pararOuPerdida = () => parar() || perdida.aborted;
       try {
-        const n = await sweepAllExpiredFiles(deps, 100, parar, (recusados) =>
+        const n = await sweepAllExpiredFiles(deps, 100, pararOuPerdida, (recusados) =>
           log(`retenção: ${recusados} arquivo(s) vencido(s) recusado(s) pelo armazenamento; ficam para a próxima rodada`),
         );
         if (n) log(`retenção: ${n} arquivo(s) vencido(s) apagado(s)`);
@@ -355,7 +357,7 @@ export async function runRetentionSweep(deps: Pick<Deps, 'db' | 'storage'>, dias
         log('falha na varredura de retenção', erro);
       }
       try {
-        const p = await purgeAllJobPayloads(deps, dias, 500, parar);
+        const p = await purgeAllJobPayloads(deps, dias, 500, pararOuPerdida);
         if (p) log(`retenção: payload de ${p} trabalho(s) antigo(s) apagado(s)`);
       } catch (erro) {
         falhou = true;
@@ -363,6 +365,10 @@ export async function runRetentionSweep(deps: Pick<Deps, 'db' | 'storage'>, dias
       }
     });
     if (!r.ran) return 'skipped';
+    if (r.lost) {
+      log('retenção interrompida: a conexão que segurava a trava caiu; a próxima rodada continua');
+      return 'error';
+    }
     return falhou ? 'error' : 'ran';
   } catch (erro) {
     log('falha na varredura de retenção', erro);
@@ -377,8 +383,14 @@ export async function runOrphanSweep(
   log: LogFn,
 ): Promise<{ status: SweepStatus; apagados: number }> {
   try {
-    const r = await withTryAdvisoryLock(deps.db, LOCK_ORPHAN_SWEEP, () => sweepOrphanObjects(deps, opcoes));
+    const r = await withTryAdvisoryLock(deps.db, LOCK_ORPHAN_SWEEP, (perdida) =>
+      sweepOrphanObjects(deps, { ...opcoes, parar: () => opcoes.parar?.() === true || perdida.aborted }),
+    );
     if (!r.ran) return { status: 'skipped', apagados: 0 };
+    if (r.lost) {
+      log(`varredura de objetos órfãos interrompida: a conexão que segurava a trava caiu (${r.value} apagado(s) antes)`);
+      return { status: 'error', apagados: r.value };
+    }
     if (r.value) log(`armazenamento: ${r.value} objeto(s) sem registro apagado(s)`);
     return { status: 'ran', apagados: r.value };
   } catch (erro) {

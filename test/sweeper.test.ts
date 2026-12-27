@@ -175,4 +175,53 @@ describe('varredura com várias réplicas', () => {
     const { rows } = await db.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND objid = $1", [LOCK_ORPHAN_SWEEP]);
     expect(rows[0].n).toBe(0);
   });
+
+  it('conexão da trava que cai interrompe a retenção antes do próximo lote; a rodada seguinte continua', async () => {
+    await sweepAllExpiredFiles({ db, storage: bucket().storage }); // limpa vencidos de outros testes
+    const b = bucket();
+    const vencidos = await semearVencidos(250);
+    const deleteMany = b.storage.deleteMany;
+    let lotes = 0;
+    b.storage.deleteMany = async (keys) => {
+      lotes++;
+      if (lotes === 1) {
+        // Failover, rede ou um DBA: a conexão que segura a trava cai no meio do 1º lote.
+        await outraReplica.query("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND objid = $1", [LOCK_RETENTION_SWEEP]);
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      return deleteMany(keys);
+    };
+    const avisos: string[] = [];
+    expect(await runRetentionSweep({ db, storage: b.storage }, 7, () => false, (m) => avisos.push(m))).toBe('error');
+    // O lote em andamento termina (objetos e linhas juntos); o seguinte não começa sem a trava.
+    expect(lotes).toBe(1);
+    expect(await restantes(vencidos)).toHaveLength(150);
+    expect(avisos).toContain('retenção interrompida: a conexão que segurava a trava caiu; a próxima rodada continua');
+    // A conexão caída foi descartada: a trava está livre e a próxima rodada termina o serviço.
+    expect(await runRetentionSweep({ db, storage: b.storage }, 7, () => false, semLog)).toBe('ran');
+    expect(await restantes(vencidos)).toEqual([]);
+  });
+
+  it('conexão da trava que cai interrompe a varredura de órfãos antes da próxima página', async () => {
+    const b = bucket();
+    const orfaos = Array.from({ length: 6 }, () => `${randomUUID()}/${randomUUID()}`);
+    for (const k of orfaos) await b.storage.put(k, Buffer.alloc(0), 'application/pdf');
+    const deleteMany = b.storage.deleteMany;
+    let paginas = 0;
+    b.storage.deleteMany = async (keys) => {
+      paginas++;
+      await outraReplica.query("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND objid = $1", [LOCK_ORPHAN_SWEEP]);
+      await new Promise((r) => setTimeout(r, 300));
+      return deleteMany(keys);
+    };
+    const avisos: string[] = [];
+    expect(await runOrphanSweep({ db, storage: b.storage }, { idadeMinimaMs: 0, pageSize: 2 }, (m) => avisos.push(m))).toEqual({
+      status: 'error',
+      apagados: 2,
+    });
+    expect(paginas).toBe(1);
+    expect(avisos.some((m) => m.startsWith('varredura de objetos órfãos interrompida'))).toBe(true);
+    const { rows } = await db.query("SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND objid = $1", [LOCK_ORPHAN_SWEEP]);
+    expect(rows[0].n).toBe(0);
+  });
 });
