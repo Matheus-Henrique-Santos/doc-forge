@@ -1,0 +1,2 @@
+# Scripts do Windows com CRLF no checkout (o PowerShell 5.1 e o Notepad esperam isso).
+*.ps1 text eol=crlf

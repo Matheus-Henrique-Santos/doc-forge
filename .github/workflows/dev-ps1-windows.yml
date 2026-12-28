@@ -1,0 +1,99 @@
+name: dev.ps1 no Windows
+
+# O PC de desenvolvimento é Windows: o dev.ps1 precisa funcionar no Windows PowerShell 5.1
+# (o que vem no Windows 10/11) e no PowerShell 7, num Windows de verdade. Roda só quando o
+# script, os testes dele ou este workflow mudam, ou à mão.
+on:
+  push:
+    branches: [main]
+    paths:
+      - dev.ps1
+      - tests/dev.Tests.ps1
+      - .gitattributes
+      - .github/workflows/dev-ps1-windows.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - dev.ps1
+      - tests/dev.Tests.ps1
+      - .gitattributes
+      - .github/workflows/dev-ps1-windows.yml
+  workflow_dispatch:
+
+concurrency:
+  group: dev-ps1-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: dev.ps1 (${{ matrix.shell }})
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # powershell = Windows PowerShell 5.1; pwsh = PowerShell 7.x
+        shell: [powershell, pwsh]
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Versão do PowerShell
+        run: $PSVersionTable | Out-String | Write-Host
+
+      - name: Parse sem erros nesta versão (dev.ps1 e testes)
+        run: |
+          $falhou = $false
+          foreach ($arquivo in '.\dev.ps1', '.\tests\dev.Tests.ps1') {
+            $erros = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $arquivo).Path, [ref]$null, [ref]$erros) | Out-Null
+            if ($erros) { $erros | ForEach-Object { Write-Host "${arquivo}: $_" }; $falhou = $true }
+          }
+          if ($falhou) { exit 1 }
+
+      - name: PSScriptAnalyzer (erros e sintaxe compatível com o 5.1)
+        run: |
+          if (-not (Get-Module -ListAvailable PSScriptAnalyzer)) {
+            Install-Module PSScriptAnalyzer -Scope CurrentUser -Force -Repository PSGallery
+          }
+          Import-Module PSScriptAnalyzer
+          $achados = @(Invoke-ScriptAnalyzer -Path .\dev.ps1 -Severity Error, ParseError)
+          $achados += @(Invoke-ScriptAnalyzer -Path .\dev.ps1 -Settings @{
+              IncludeRules = @('PSUseCompatibleSyntax')
+              Rules = @{ PSUseCompatibleSyntax = @{ Enable = $true; TargetVersions = @('5.1') } }
+            })
+          $achados | Format-Table -AutoSize | Out-String | Write-Host
+          if ($achados.Count -gt 0) { exit 1 }
+
+      - name: Pester
+        run: |
+          if (-not (Get-Module -ListAvailable Pester | Where-Object Version -ge '5.0.0')) {
+            Install-Module Pester -MinimumVersion 5.0.0 -Scope CurrentUser -Force -SkipPublisherCheck -Repository PSGallery
+          }
+          Import-Module Pester -MinimumVersion 5.0.0
+          Invoke-Pester -Path .\tests\dev.Tests.ps1 -CI
+
+      - name: .\dev.ps1 help e a checagem do Docker sem Docker no PATH
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $exe = (Get-Process -Id $PID).Path
+
+          $ajuda = & $exe -NoProfile -ExecutionPolicy Bypass -File .\dev.ps1 help 2>&1 | Out-String
+          Write-Host $ajuda
+          if ($LASTEXITCODE -ne 0 -or $ajuda -notmatch 'Acao Help') { Write-Host "help falhou (saida $LASTEXITCODE)"; exit 1 }
+
+          # O runner tem o Docker; tira do PATH toda pasta com docker.exe para simular o PC sem ele.
+          $env:PATH = @($env:PATH -split ';' | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'docker.exe')) }) -join ';'
+          $saida = & $exe -NoProfile -ExecutionPolicy Bypass -File .\dev.ps1 2>&1 | Out-String
+          $codigo = $LASTEXITCODE
+          Write-Host $saida
+          if ($codigo -ne 1) { Write-Host "esperava saida 1, veio $codigo"; exit 1 }
+          if ($saida -notmatch 'ERRO: Docker Desktop n.o encontrado') { Write-Host 'mensagem do Docker ausente'; exit 1 }
+          if ($saida -match 'CategoryInfo|FullyQualifiedErrorId|At line') { Write-Host 'saiu stack trace'; exit 1 }
+          if (Test-Path .env) { Write-Host 'criou .env antes de checar o Docker'; exit 1 }
+          exit 0
