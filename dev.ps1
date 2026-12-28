@@ -5,16 +5,23 @@
     .\dev.ps1                # sobe
     .\dev.ps1 -Acao Status
     .\dev.ps1 -Acao Reset -Sim
+    .\dev.ps1 -Acao Validate   # confere a API de ponta a ponta (sobe a stack se preciso)
+    .\dev.ps1 -Acao Help       # esta ajuda (não precisa do Docker)
+.NOTES
+    Roda no Windows PowerShell 5.1 (o que vem no Windows 10/11) e no PowerShell 7.x.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Up', 'Down', 'Reset', 'Logs', 'Status', 'Validate')]
+    [ValidateSet('Up', 'Down', 'Reset', 'Logs', 'Status', 'Validate', 'Help')]
     [string]$Acao = 'Up',
     [switch]$Sim
 )
 
+# Este arquivo tem BOM (o 5.1 lê script UTF-8 sem BOM como ANSI e quebra acentos e aspas);
+# tests/dev.Tests.ps1 e o job dev-ps1-windows do CI conferem.
 $ErrorActionPreference = 'Stop'
 Set-Location -Path $PSScriptRoot
+$ScriptFile = $PSCommandPath
 
 function Stop-ComErro([string]$Mensagem) {
     Write-Host "ERRO: $Mensagem" -ForegroundColor Red
@@ -26,13 +33,19 @@ function Stop-ComErro([string]$Mensagem) {
 # do Docker rodam com Continue e só olham o código de saída.
 function Invoke-Sondagem([scriptblock]$Bloco) {
     $ErrorActionPreference = 'Continue'
-    $saida = & $Bloco 2>$null
+    # Comando inexistente não mexe no LASTEXITCODE: sem zerar antes, um 0 antigo diria "ok".
+    $global:LASTEXITCODE = -1
+    try {
+        $saida = & $Bloco 2>$null
+    } catch {
+        return @{ Ok = $false; Saida = $null }
+    }
     return @{ Ok = ($LASTEXITCODE -eq 0); Saida = $saida }
 }
 
 function Test-Docker {
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-        Stop-ComErro 'Docker não encontrado. Instale o Docker Desktop com o backend WSL2.'
+        Stop-ComErro 'Docker Desktop não encontrado (comando docker fora do PATH). Instale o Docker Desktop (https://www.docker.com/products/docker-desktop/) com o backend WSL2.'
     }
     if (-not (Invoke-Sondagem { docker info }).Ok) { Stop-ComErro 'O Docker não está rodando. Abra o Docker Desktop e tente de novo.' }
     if (-not (Invoke-Sondagem { docker compose version }).Ok) { Stop-ComErro "Docker Compose v2 não encontrado (comando 'docker compose')." }
@@ -107,7 +120,18 @@ function Invoke-Validate {
     exit $LASTEXITCODE
 }
 
+# A ajuda é o bloco de comentário do topo (uma fonte só), sem os títulos .SYNOPSIS/.EXAMPLE.
+function Show-Help {
+    $dentro = $false
+    foreach ($linha in [System.IO.File]::ReadAllLines($ScriptFile)) {
+        if ($linha -match '^<#') { $dentro = $true; continue }
+        if ($linha -match '^#>') { break }
+        if ($dentro -and $linha -notmatch '^\.[A-Z]+') { Write-Host $linha }
+    }
+}
+
 switch ($Acao) {
+    'Help' { Show-Help }
     'Up' { Start-Stack }
     'Validate' { Invoke-Validate }
     'Down' { Test-Docker; docker compose down }
